@@ -182,7 +182,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
                 .setImage(`attachment://${name}`)
                 .setFooter({ text: `VibeBlox Payment • QRIS ${p.label}` })
                 .setTimestamp();
-            // catat QRIS mana yang dipakai invoice ini -> admin tahu cek mutasi di DANA atau ShopeePay
+            // catat QR mana yang DIKIRIM (petunjuk untuk admin; metode bayar sebenarnya dipilih staf saat Done)
             InvoiceRecord.updateOne({ messageId: invoiceMessage.id }, { $set: { qrisVia: key } }).catch(() => {});
             scheduleVerifPanel();
             return { embeds: [embed], files: [new AttachmentBuilder(buffer, { name })] };
@@ -296,10 +296,10 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
             // 🟡 menunggu dicek -> ✅ sudah dibayar (tetap tampil sampai invoice di-Done / dibatalkan)
             const waiting = await InvoiceRecord.find({ status: 'waiting' }).sort({ proofAt: 1 }).lean();
             const paid = await InvoiceRecord.find({ status: 'paid' }).sort({ paidAt: 1 }).lean();
-            const bukti = (r) => (r.proofUrl ? ` · [bukti](${r.proofUrl})` : '') + (r.qrisVia && r.qrisVia !== CFG.QRIS_DEFAULT ? ` · QRIS **${qrisProfile(r.qrisVia).label}**` : '');
+            const bukti = (r) => (r.proofUrl ? ` · [bukti](${r.proofUrl})` : '') + (r.qrisVia && r.qrisVia !== CFG.QRIS_DEFAULT ? ` · 📱 QR ${qrisProfile(r.qrisVia).label} dikirim` : ''); // petunjuk saja: pembeli bisa bayar lewat metode lain
             const lines = [
                 ...waiting.map(r => `🟡 <#${r.channelId}> · **Rp ${fmt(r.total)}**\n└ ${r.kodeUnik ? `kode ${r.kodeUnik} · ` : ''}<@${r.buyerId}> · <t:${core.ts(r.proofAt)}:R>${bukti(r)}`),
-                ...paid.map(r => `✅ <#${r.channelId}> · **Rp ${fmt(r.total)}** · **Dibayar**\n└ ${r.buyerId ? `<@${r.buyerId}> · ` : ''}<t:${core.ts(r.paidAt || new Date())}:R>${r.qrisVia && r.qrisVia !== CFG.QRIS_DEFAULT ? ` · QRIS **${qrisProfile(r.qrisVia).label}**` : ''}`)
+                ...paid.map(r => `✅ <#${r.channelId}> · **Rp ${fmt(r.total)}** · **Dibayar**\n└ ${r.buyerId ? `<@${r.buyerId}> · ` : ''}<t:${core.ts(r.paidAt || new Date())}:R>${r.qrisVia && r.qrisVia !== CFG.QRIS_DEFAULT ? ` · 📱 QR ${qrisProfile(r.qrisVia).label} dikirim` : ''}`)
             ];
             // Daftar TIDAK dipotong: kalau satu pesan penuh, lanjut ke pesan berikutnya (lanjutan 2, 3, …)
             const chunks = [];
