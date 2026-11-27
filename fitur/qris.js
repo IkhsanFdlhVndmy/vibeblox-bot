@@ -51,7 +51,7 @@ function verifyDynamicQris(dynamicPayload, staticPayload, amount, nmid, merchant
     try { d = Object.fromEntries(parseTLV(dynamicPayload)); s = Object.fromEntries(parseTLV(staticPayload)); }
     catch (e) { return [e.message]; }
     if (d['54'] !== String(amount)) problems.push(`nominal ${d['54']} ≠ ${amount}`);
-    for (const tag of ['26', '51', '52', '53', '58', '59', '60', '61']) {
+    for (const tag of ['26', '51', '52', '53', '58', '59', '60', '61', '62']) {
         if ((s[tag] || null) !== (d[tag] || null)) problems.push(`tag ${tag} berubah`);
     }
     if (nmid && !(d['51'] || '').includes(nmid)) problems.push('NMID tidak cocok');
@@ -66,6 +66,15 @@ async function renderPng(payload) {
     return toPngBuffer(payload, { ecl: 'M', scale: 8, border: 4 });
 }
 
+// QRIS STATIS (tanpa nominal) dari kode aslinya -> gambar selalu tersedia (tidak bergantung link yang bisa kedaluwarsa)
+async function makeStaticQris(staticPayload, nmid, merchantName) {
+    if (crc16(staticPayload.slice(0, -4)) !== staticPayload.slice(-4)) throw new Error('CRC QRIS asli tidak valid');
+    const t = Object.fromEntries(parseTLV(staticPayload));
+    if (nmid && !(t['51'] || '').includes(nmid)) throw new Error('NMID tidak cocok');
+    if (merchantName && t['59'] !== merchantName) throw new Error('nama merchant tidak cocok');
+    return { payload: staticPayload, buffer: await renderPng(staticPayload) };
+}
+
 async function makeQris(staticPayload, amount, nmid, merchantName) {
     const payload = buildDynamicQris(staticPayload, amount);
     const problems = verifyDynamicQris(payload, staticPayload, amount, nmid, merchantName);
@@ -74,4 +83,4 @@ async function makeQris(staticPayload, amount, nmid, merchantName) {
     return { payload, buffer };
 }
 
-module.exports = { parseTLV, crc16, buildDynamicQris, verifyDynamicQris, renderPng, makeQris };
+module.exports = { parseTLV, crc16, buildDynamicQris, verifyDynamicQris, renderPng, makeQris, makeStaticQris };

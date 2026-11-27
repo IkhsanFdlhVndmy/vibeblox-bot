@@ -58,8 +58,15 @@ module.exports = function setupFitur(ctx) {
         },
         {
             name: 'qris-tes', description: '[Owner/Handler] Buat QRIS bernominal untuk uji bayar (hanya terlihat olehmu)',
-            options: [{ name: 'nominal', description: 'Nominal Rupiah, contoh 1000', type: 4, required: true, min_value: 1000, max_value: 10000000 }]
-        }
+            options: [
+                { name: 'nominal', description: 'Nominal Rupiah, contoh 1000', type: 4, required: true, min_value: 1000, max_value: 10000000 },
+                { name: 'qris', description: 'QRIS yang dites (kosongkan = QRIS yang sedang aktif)', type: 3, required: false, choices: [
+                    { name: 'DANA (utama)', value: 'dana' }, { name: 'ShopeePay (cadangan)', value: 'shopee' }
+                ] }
+            ]
+        },
+        { name: 'qrisdana', description: '[Owner/Handler] Pakai QRIS DANA (utama) untuk semua pembayaran QRIS' },
+        { name: 'qrisshopee', description: '[Owner/Handler] Pakai QRIS ShopeePay (cadangan, saat limit DANA hampir habis)' }
     ];
     const commandNames = new Set(commands.map(c => c.name));
 
@@ -94,6 +101,8 @@ module.exports = function setupFitur(ctx) {
                 if (n === 'laporan') return await ops.handleLaporanCommand(interaction);
                 if (n === 'balas') return await ops.handleBalas(interaction);
                 if (n === 'restock-sold') return await stok.handleRestockSold(interaction);
+                if (n === 'qrisdana') return await bayar.handleQrisSwitch(interaction, 'dana');
+                if (n === 'qrisshopee') return await bayar.handleQrisSwitch(interaction, 'shopee');
                 if (n === 'qris-tes') {
                     if (!core.isInvoiceStaff(interaction.member)) return interaction.reply({ content: '❌ Khusus Owner dan Handler.', flags: MessageFlags.Ephemeral });
                     return await bayar.qrisTest(interaction);
@@ -135,6 +144,10 @@ module.exports = function setupFitur(ctx) {
 
         // Transaksi
         beginDone: (rec) => riwayat.beginDone(rec),
+        lockDone: async (rec) => {
+            try { return await riwayat.lockDone(rec, (ex) => FX.duplicateDoneMessage(ex)); }
+            catch (e) { console.error('[FITUR] lockDone:', e.message); return { stop: '❌ Database sedang bermasalah — transaksi **BELUM dicatat**. Tekan **Done** lagi sebentar lagi.', retry: true }; }
+        },
         abortDone: safe('abortDone', (key) => riwayat.abortDone(key)),
         afterDone: safe('afterDone', async ({ kind, channel, invoiceMessageId, type, buyerId, robux }) => {
             core.stat('transaksi_selesai');
@@ -272,6 +285,7 @@ module.exports = function setupFitur(ctx) {
         releaseInvoice: safe('releaseInvoice', (messageId) => bayar.onInvoiceCancelled(messageId)),
         onInvoiceCancelled: safe('onInvoiceCancelled', (messageId) => bayar.onInvoiceCancelled(messageId)),
         buildQrisPayment: safe('buildQrisPayment', (msg) => bayar.buildQrisPayment(msg)),
+        buildStaticQrisPayment: safe('buildStaticQrisPayment', (desc) => bayar.buildStaticQrisPayment(desc)),
         onTicketMessage: safe('onTicketMessage', (message) => bayar.onTicketMessage(message)),
         onFormEdited: safe('onFormEdited', (channel, d) => bayar.onFormEdited(channel, d)),
 

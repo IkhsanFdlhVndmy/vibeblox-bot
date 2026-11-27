@@ -43,8 +43,10 @@ module.exports = function createRiwayat(ctx, core) {
             channelId: rec.channel?.id || null, channelName: rec.channel?.name || null,
             staffId: rec.staffId || null, partnerId: rec.partnerId || null,
             kodeUnik: rec.kodeUnik || 0,
+            qrisVia: rec.qrisVia || null,
             isPreOrder: isPO(rec.channel?.name),
             poOutstanding: false, // Done = Robux sudah dikirim, jadi tidak ada PO terutang setelah Done
+            counted: false,       // uang belum ditambahkan -> diklaim dulu (claimDone) sebelum dihitung
             createdAt: new Date()
         };
         try {
@@ -55,10 +57,33 @@ module.exports = function createRiwayat(ctx, core) {
                 const existing = await Transaction.findOne({ key: rec.key }).lean().catch(() => null);
                 return { duplicate: true, existing };
             }
-            // Database bermasalah: JANGAN blokir alur lama (perilaku sama seperti sebelum fitur ini ada)
-            console.error('[RIWAYAT] Gagal catat transaksi (alur tetap lanjut):', e.message);
+            console.error('[RIWAYAT] Gagal buat kunci transaksi:', e.message);
             return { ok: false, error: e.message };
         }
+    }
+    // Klaim ATOMIK: hanya 1 proses yang bisa mengubah counted false -> true. Yang berhasil klaim = yang menambah uang.
+    // (true = berhasil, false = sudah diklaim proses lain / sudah dihitung). Error database dilempar ke pemanggil.
+    async function claimDone(key) {
+        const r = await Transaction.findOneAndUpdate({ key, counted: false }, { $set: { counted: true } }, { returnDocument: 'after' }).lean();
+        return !!r;
+    }
+    // Kunci + klaim untuk tombol Done. Return { go: true } atau { stop: '<pesan>', retry: bool }
+    async function lockDone(rec, dupMessage) {
+        const DB_BUSY = '❌ Database sedang lambat/bermasalah — transaksi **BELUM dicatat** & uang **belum ditambahkan**. Tunggu sebentar lalu tekan **Done** lagi.';
+        const b = await beginDone(rec);
+        if (b.error) return { stop: DB_BUSY, retry: true };
+        // Sudah ada catatan: hanya boleh dilanjutkan kalau uangnya TERBUKTI belum dihitung (counted === false)
+        if (b.duplicate && b.existing?.counted !== false) return { stop: dupMessage(b.existing) };
+        try {
+            if (!(await claimDone(rec.key))) {
+                const ex = await Transaction.findOne({ key: rec.key }).lean().catch(() => null);
+                return { stop: dupMessage(ex) };
+            }
+        } catch (e) {
+            console.error('[RIWAYAT] Gagal klaim transaksi:', e.message);
+            return { stop: DB_BUSY, retry: true };
+        }
+        return { go: true };
     }
     async function abortDone(key) {
         await Transaction.deleteOne({ key }).catch(e => console.error('[RIWAYAT] Gagal batalkan catatan:', e.message));
@@ -198,6 +223,7 @@ module.exports = function createRiwayat(ctx, core) {
     function filterFor(user) {
         return {
             source: { $ne: 'expense' },
+            counted: { $ne: false }, // kunci Done yang uangnya belum dihitung tidak ditampilkan
             $or: [{ buyerId: user.id }, { buyerId: null, buyerName: user.username.toLowerCase() }]
         };
     }
@@ -284,5 +310,5 @@ module.exports = function createRiwayat(ctx, core) {
         return interaction.editReply(await buildRiwayat(user, parseInt(pageStr, 10) || 1, staff));
     }
 
-    return { beginDone, abortDone, recordManual, recordExpense, runImport, parseLegacy, handleCommand, handleButton, buildRiwayat, isPO, TYPE_LABEL, METHOD_LABEL };
+    return { beginDone, claimDone, lockDone, abortDone, recordManual, recordExpense, runImport, parseLegacy, handleCommand, handleButton, buildRiwayat, isPO, TYPE_LABEL, METHOD_LABEL };
 };

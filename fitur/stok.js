@@ -20,11 +20,12 @@ module.exports = function createStok(ctx, core, riwayat) {
     const sellable = (funds) => Math.max(0, (Number(funds) || 0) - CFG.STOCK_RESERVE);
 
     function panelCommunityLine(num, grp, val, fundsAt) {
+        // ringkas supaya muat 1 baris di HP: "C1 BEJIRLAH" (bukan "Community 1 (BEJIRLAH)"), satuan R$
         if (val === null || val === undefined) {
-            return `🏢 **Community ${num} (${grp.name}):** ${fundsAt ? '⚠️ *Gagal ambil data*' : '*memuat...*'}`;
+            return `🏢 **C${num} ${grp.name}:** ${fundsAt ? '⚠️ *gagal ambil data*' : '*memuat...*'}`;
         }
         const low = val < CFG.STOCK_LOW;
-        return `🏢 **Community ${num} (${grp.name}):** \`${fmt(val)} Robux\`${low ? ' 🔴' : ''}\n└ ${low ? '⚠️' : '🟢'} Bisa dijual: \`${fmt(sellable(val))} Robux\`${low ? ' · **menipis**' : ''}`;
+        return `🏢 **C${num} ${grp.name}:** \`${fmt(val)} R$\`${low ? ' 🔴' : ''}\n└ ${low ? '⚠️' : '🟢'} Bisa dijual: \`${fmt(sellable(val))} R$\`${low ? ' · **menipis**' : ''}`;
     }
     // (tampilan ringkas lama, tidak dipakai panel lagi)
     function panelCommunityBlock(num, grp, val, fundsAt) { return panelCommunityLine(num, grp, val, fundsAt); }
@@ -37,6 +38,13 @@ module.exports = function createStok(ctx, core, riwayat) {
     async function nearestRestock() {
         return Restock.findOne({ status: 'pending' }).sort({ arrivalTimestamp: 1 }).lean().catch(() => null);
     }
+    // versi pendek untuk panel (muat di HP): hitung mundur & tanggal di 2 baris terpisah
+    function etaPanelLines(restock) {
+        if (!restock) return ['└ 🕐 Masuk: menunggu info admin'];
+        if (new Date(restock.arrivalTimestamp).getTime() <= Date.now()) return ['└ 🕐 Masuk: sedang diproses'];
+        const t = core.ts(restock.arrivalTimestamp);
+        return [`└ 🕐 Masuk <t:${t}:R>`, `└ 📅 <t:${t}:d> <t:${t}:t>`];
+    }
     function etaText(restock) {
         if (!restock) return 'akan diinformasikan admin';
         if (new Date(restock.arrivalTimestamp).getTime() <= Date.now()) return 'sedang diproses, sebentar lagi masuk';
@@ -44,12 +52,6 @@ module.exports = function createStok(ctx, core, riwayat) {
         return `<t:${t}:F> (<t:${t}:R>)`;
     }
 
-    function etaShort(restock) {
-        if (!restock) return 'belum dijadwalkan';
-        if (new Date(restock.arrivalTimestamp).getTime() <= Date.now()) return 'sedang diproses';
-        const t = core.ts(restock.arrivalTimestamp);
-        return `<t:${t}:d> <t:${t}:t> (<t:${t}:R>)`;
-    }
 
     async function poStatus() {
         const pending = h.getPendingCache();
@@ -60,7 +62,7 @@ module.exports = function createStok(ctx, core, riwayat) {
         }
         const active = await InvoiceTracker.find({}).lean().catch(() => []);
         const activePO = active.filter(i => isPOChannel(i.channelId, i.channelName)).reduce((s, i) => s + (i.amount || 0), 0);
-        const owed = await Transaction.find({ type: 'community', poOutstanding: true }).select('robux').lean().catch(() => []);
+        const owed = await Transaction.find({ type: 'community', poOutstanding: true, counted: { $ne: false } }).select('robux').lean().catch(() => []);
         const owedSum = owed.reduce((s, t) => s + (t.robux || 0), 0);
         const used = activePO + owedSum;
         return { quota, pendingKnown, activePO, owed: owedSum, used, left: quota - used };
@@ -72,10 +74,12 @@ module.exports = function createStok(ctx, core, riwayat) {
             const po = await poStatus();
             const restock = await nearestRestock();
             summaryLines.push('');
-            summaryLines.push(`📦 **Pre-Order** *(kuota dari Robux pending)*`);
-            summaryLines.push(`└ Kuota: \`${po.pendingKnown ? fmt(po.quota) : '…'} Robux\` · Terpakai: \`${fmt(po.used)} Robux\``);
-            summaryLines.push(`└ ${po.left < 0 ? '🔴' : '🟢'} Sisa kuota PO: \`${po.pendingKnown ? fmt(po.left) : '…'} Robux\`${po.left < 0 ? ' · ⚠️ **kuota PO penuh**' : ''}`);
-            summaryLines.push(`└ Estimasi masuk: ${etaText(restock)}`);
+            // 1 angka per baris supaya tidak terpotong di HP
+            summaryLines.push(`📦 **Pre-Order** *(dari pending)*`);
+            summaryLines.push(`└ Kuota: \`${po.pendingKnown ? fmt(po.quota) : '…'} R$\``);
+            summaryLines.push(`└ Terpakai: \`${fmt(po.used)} R$\``);
+            summaryLines.push(`└ ${po.left < 0 ? '🔴' : '🟢'} Sisa: \`${po.pendingKnown ? fmt(po.left) : '…'} R$\`${po.left < 0 ? ' · ⚠️ **penuh**' : ''}`);
+            summaryLines.push(...etaPanelLines(restock));
         } catch (e) {
             console.error('[STOK] Gagal hitung PO untuk panel:', e.message);
         }

@@ -374,13 +374,33 @@ module.exports = function createEligible(ctx, core) {
         } catch (e) { return {}; }
     }
 
+    // 1 kartu "Cek Eligible Otomatis" per username per tiket (kartu baru hanya kalau username diganti)
+    const posted = new Map(); // channelId -> username (huruf kecil) yang kartunya sudah dikirim / sedang dikirim
+    async function cardAlreadyThere(channel, uname) {
+        const msgs = await channel.messages.fetch({ limit: 15 }).catch(() => null);
+        if (!msgs) return false;
+        return msgs.some(m => m.author?.id === client.user.id && m.embeds?.[0]?.title === '🔎 Cek Eligible Otomatis'
+            && String(m.embeds[0].description || '').toLowerCase().includes(`\`${uname}`));
+    }
     async function postEligibility(channel, gate) {
         if (!core.isOn('eligible_tiket') || !gate?.username) return;
+        const uname = norm(gate.username);
+        if (posted.get(channel.id) === uname) return; // username sama -> kartu sudah ada
+        posted.set(channel.id, uname);
+        if (posted.size > 2000) posted.clear();
         let result = gate.result;
         if (!result || result.status === 'error' || (result.status === 'ok' && !result.allKnown)) {
             result = await checkUsername(gate.username, 30000);
         }
-        await h.discordRetry(() => channel.send({ embeds: [buildEligibilityEmbed(result)] })).catch(e => console.error('[ELIGIBLE] Gagal kirim status eligible:', e.message));
+        const payload = { embeds: [buildEligibilityEmbed(result)] };
+        try {
+            await channel.send(payload);
+        } catch (e) {
+            // Discord lambat: pesan bisa saja SUDAH terkirim walau dilaporkan gagal -> cek dulu, baru kirim ulang (tidak dobel)
+            await new Promise(r => setTimeout(r, 2000));
+            if (await cardAlreadyThere(channel, uname)) return;
+            await channel.send(payload).catch(err => { posted.delete(channel.id); console.error('[ELIGIBLE] Gagal kirim status eligible:', err.message); });
+        }
     }
 
     // Tiket Community yang dibuka SEBELUM fitur ini dipasang: isi username-nya dari form (sekali saat bot nyala),

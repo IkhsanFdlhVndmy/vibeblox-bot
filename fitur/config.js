@@ -42,6 +42,19 @@ module.exports = {
     QRIS_PAYLOAD: '00020101021126570011ID.DANA.WWW011893600915302422717302090242271730303UMI51440014ID.CO.QRIS.WWW0215ID10265133103790303UMI5204594553033605802ID5908VibeBlox6012Kota Cilegon61054242363040955',
     QRIS_NMID: 'ID1026513310379',
     QRIS_MERCHANT_NAME: 'VibeBlox',
+    // Dua QRIS: utama (DANA Bisnis) & cadangan (ShopeePay, dipakai saat limit bulanan DANA hampir habis).
+    // Ganti yang aktif dengan /qrisdana atau /qrisshopee. Kode dibaca dari gambar QRIS resmi masing-masing.
+    QRIS_PROFILES: {
+        dana: {
+            label: 'DANA', merchant: 'VibeBlox', nmid: 'ID1026513310379',
+            payload: '00020101021126570011ID.DANA.WWW011893600915302422717302090242271730303UMI51440014ID.CO.QRIS.WWW0215ID10265133103790303UMI5204594553033605802ID5908VibeBlox6012Kota Cilegon61054242363040955'
+        },
+        shopee: {
+            label: 'ShopeePay', merchant: 'Vibeblox', nmid: 'ID1026649119660',
+            payload: '00020101021126610016ID.CO.SHOPEE.WWW01189360091800242923270208242923270303UMI51440014ID.CO.QRIS.WWW0215ID10266491196600303UMI5204581653033605802ID5908Vibeblox6007CILEGON61054242462070703A016304C0D8'
+        }
+    },
+    QRIS_DEFAULT: 'dana',
     // Total >= ini: QRIS STATIS (yang lama, nominal diketik pembeli) — sama dengan batas QRIS lama 300k (pembeli luar negeri)
     QRIS_NOMINAL_LIMIT: 300000,
 

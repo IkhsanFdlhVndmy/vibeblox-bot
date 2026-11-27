@@ -106,7 +106,7 @@ module.exports = function createOperasional(ctx, core, stok) {
 
     // ---------------- Laporan ----------------
     async function periodData(startMs, endMs) {
-        const tx = await Transaction.find({ createdAt: { $gte: new Date(startMs), $lt: new Date(endMs) } }).lean();
+        const tx = await Transaction.find({ createdAt: { $gte: new Date(startMs), $lt: new Date(endMs) }, counted: { $ne: false } }).lean();
         const income = tx.filter(t => t.source !== 'expense');
         const expense = tx.filter(t => t.source === 'expense');
         const sum = (arr) => arr.reduce((s, t) => s + (t.direction || 1) * (t.amount || 0), 0);
@@ -140,7 +140,8 @@ module.exports = function createOperasional(ctx, core, stok) {
             utama: sum(income.filter(t => t.sumber !== 'partner')), partner: sum(income.filter(t => t.sumber === 'partner')),
             manual: sum(income.filter(t => t.source === 'manual')),
             byType: by(income, t => TYPE_LABEL[t.type] || (t.source === 'manual' ? 'Manual' : null)),
-            byMethod: by(income, t => METHOD_LABEL[t.method] || null),
+            // QRIS dipisah per penyedia (DANA / ShopeePay) -> pantau limit bulanan QRIS DANA
+            byMethod: by(income, t => t.method === 'qris' && t.qrisVia && CFG.QRIS_PROFILES[t.qrisVia] ? `QRIS ${CFG.QRIS_PROFILES[t.qrisVia].label}` : (METHOD_LABEL[t.method] || null)),
             robuxByType, robuxHidden, topBuyers, counters
         };
     }

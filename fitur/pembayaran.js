@@ -67,11 +67,11 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         const fields = [];
         for (const f of embed.data.fields || []) {
             if (f.name.includes('Perhitungan')) {
-                // hitungan dibuat jelas sampai ke angka akhir, supaya pembeli tidak bingung kenapa ada tambahan
-                fields.push({ name: f.name, value: `${f.value} = Rp ${fmt(price)}\n+ Rp ${fmt(kode)} *(angka penanda pembayaranmu)*`, inline: f.inline });
+                // ringkas: hitungan + 1 baris kecil kode unik (tanpa penjelasan panjang)
+                fields.push({ name: f.name, value: `${f.value} = Rp ${fmt(price)}\n-# + Rp ${fmt(kode)} kode unik`, inline: f.inline });
             } else if (f.name.includes('Total Bayar')) {
-                fields.push({ name: f.name, value: `**Rp ${fmt(total)}**`, inline: f.inline });
-                fields.push({ name: '📌 Penting', value: `Transfer **tepat Rp ${fmt(total)}** ya (jangan dibulatkan), supaya pembayaranmu langsung dikenali admin 🙏`, inline: false });
+                // nilai HANYA 1 angka (dibaca ulang tombol QRIS & Done) -> petunjuk ditaruh di judul kolom
+                fields.push({ name: '💰 Total Bayar (transfer persis)', value: `**Rp ${fmt(total)}**`, inline: f.inline });
             } else fields.push(f);
         }
         embed.setFields(fields);
@@ -114,6 +114,54 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         const firstLine = String(f.value).split('\n')[0];
         return parseInt(firstLine.replace(/[^\d]/g, ''), 10) || 0;
     }
+    // ---------------- QRIS aktif (utama DANA / cadangan ShopeePay) ----------------
+    let qrisActive = CFG.QRIS_DEFAULT;
+    const qrisProfile = (key = qrisActive) => CFG.QRIS_PROFILES[key] || CFG.QRIS_PROFILES[CFG.QRIS_DEFAULT];
+    async function loadQrisActive() {
+        try {
+            const v = await core.getState('qris_active', CFG.QRIS_DEFAULT);
+            if (CFG.QRIS_PROFILES[v]) qrisActive = v;
+        } catch (e) { console.error('[QRIS] Gagal baca QRIS aktif (pakai DANA):', e.message); }
+    }
+    async function setQrisActive(key) {
+        if (!CFG.QRIS_PROFILES[key]) throw new Error('QRIS tidak dikenal');
+        await core.setState('qris_active', key); // simpan dulu -> kalau gagal, QRIS aktif TIDAK berubah
+        qrisActive = key;
+    }
+    // /qrisdana & /qrisshopee
+    async function handleQrisSwitch(interaction, key) {
+        if (!core.isInvoiceStaff(interaction.member)) return interaction.reply({ content: '❌ Khusus Owner dan Handler.', flags: MessageFlags.Ephemeral });
+        const p = qrisProfile(key);
+        const before = qrisActive;
+        try { await setQrisActive(key); }
+        catch (e) { return interaction.reply({ content: `❌ Gagal mengganti QRIS (${e.message}). QRIS aktif tetap **${qrisProfile(before).label}**.`, flags: MessageFlags.Ephemeral }); }
+        console.log(`[QRIS] QRIS aktif: ${qrisProfile(before).label} -> ${p.label} (oleh ${interaction.user.tag || interaction.user.id})`);
+        const same = before === key;
+        return interaction.reply({
+            content: `${same ? 'ℹ️ QRIS aktif memang sudah' : '✅ QRIS aktif sekarang'} **${p.label}** (penerima **${p.merchant}**, NMID \`${p.nmid}\`).\n` +
+                `-# Berlaku untuk tombol QRIS & /qris mulai sekarang. QR yang sudah terkirim sebelumnya tetap ke QRIS lamanya — cek mutasi di aplikasi masing-masing.`,
+            flags: MessageFlags.Ephemeral
+        });
+    }
+    // Gambar QRIS STATIS dari QRIS aktif (untuk /qris & tombol QRIS saat QR bernominal tidak dipakai)
+    async function buildStaticQrisPayment(description) {
+        const p = qrisProfile();
+        const key = qrisActive;
+        try {
+            const { buffer } = await QR.makeStaticQris(p.payload, p.nmid, p.merchant);
+            const name = `qris-vibeblox-${key}.png`;
+            const embed = new EmbedBuilder().setColor(0x4F4580).setTitle('💳 Pembayaran QRIS VibeBlox')
+                .setDescription(`${description || 'Silakan scan QRIS di bawah ini untuk melakukan pembayaran.'}\nPastikan penerima di aplikasimu **${p.merchant}**.`)
+                .setImage(`attachment://${name}`)
+                .setFooter({ text: `VibeBlox Payment • QRIS ${p.label}` })
+                .setTimestamp();
+            return { embeds: [embed], files: [new AttachmentBuilder(buffer, { name })] };
+        } catch (e) {
+            console.error('[QRIS] Gagal membuat QRIS statis:', e.message);
+            return null;
+        }
+    }
+
     async function buildQrisPayment(invoiceMessage) {
         if (!core.isOn('qris_otomatis')) return null;
         try {
@@ -125,13 +173,18 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
                 console.error(`[QRIS] Nominal invoice (${amount}) beda dengan data (${rec.total}) -> pakai QRIS statis`);
                 return null;
             }
-            const { buffer } = await QR.makeQris(CFG.QRIS_PAYLOAD, amount, CFG.QRIS_NMID, CFG.QRIS_MERCHANT_NAME);
+            const key = qrisActive; // dikunci di awal: 1 QR = 1 QRIS, walau QRIS aktif diganti di tengah jalan
+            const p = qrisProfile(key);
+            const { buffer } = await QR.makeQris(p.payload, amount, p.nmid, p.merchant);
             const name = `qris-vibeblox-${amount}.png`;
             const embed = new EmbedBuilder().setColor(0x4F4580).setTitle('💳 Pembayaran QRIS VibeBlox')
-                .setDescription(`Scan QRIS di bawah ini. **Nominal sudah terisi otomatis:**\n# Rp ${fmt(amount)}\nSebelum bayar, pastikan di aplikasimu tertulis penerima **${CFG.QRIS_MERCHANT_NAME}** dan nominal **Rp ${fmt(amount)}**.`)
+                .setDescription(`Scan QRIS di bawah ini. **Nominal sudah terisi otomatis:**\n# Rp ${fmt(amount)}\nSebelum bayar, pastikan di aplikasimu tertulis penerima **${p.merchant}** dan nominal **Rp ${fmt(amount)}**.`)
                 .setImage(`attachment://${name}`)
-                .setFooter({ text: 'VibeBlox Payment' })
+                .setFooter({ text: `VibeBlox Payment • QRIS ${p.label}` })
                 .setTimestamp();
+            // catat QRIS mana yang dipakai invoice ini -> admin tahu cek mutasi di DANA atau ShopeePay
+            InvoiceRecord.updateOne({ messageId: invoiceMessage.id }, { $set: { qrisVia: key } }).catch(() => {});
+            scheduleVerifPanel();
             return { embeds: [embed], files: [new AttachmentBuilder(buffer, { name })] };
         } catch (e) {
             console.error('[QRIS] QRIS otomatis gagal, pakai QRIS statis:', e.message);
@@ -140,11 +193,13 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     }
     async function qrisTest(interaction) {
         const amount = interaction.options.getInteger('nominal');
+        const key = interaction.options.getString?.('qris') || qrisActive;
+        const p = qrisProfile(key);
         try {
-            const { buffer, payload } = await QR.makeQris(CFG.QRIS_PAYLOAD, amount, CFG.QRIS_NMID, CFG.QRIS_MERCHANT_NAME);
+            const { buffer, payload } = await QR.makeQris(p.payload, amount, p.nmid, p.merchant);
             const name = `qris-tes-${amount}.png`;
             const embed = new EmbedBuilder().setColor(0xFEE75C).setTitle('🧪 QRIS Tes (hanya terlihat olehmu)')
-                .setDescription(`Nominal: **Rp ${fmt(amount)}**\nScan dengan aplikasi e-wallet/m-banking. Pastikan penerima **${CFG.QRIS_MERCHANT_NAME}** & nominal sama, bayar, lalu cek uangnya masuk di Dana Bisnis.\n\nSetelah berhasil, aktifkan dengan \`/pengaturan fitur:QRIS bernominal otomatis status:ON\`.\n-# Pemeriksaan otomatis: CRC ✅ · nominal ✅ · merchant & NMID ✅ · baca ulang gambar ✅\n-# Kode: \`${payload.slice(0, 40)}…\``)
+                .setDescription(`QRIS: **${p.label}** · Nominal: **Rp ${fmt(amount)}**\nScan dengan aplikasi e-wallet/m-banking. Pastikan penerima **${p.merchant}** & nominal sama, bayar, lalu cek uangnya masuk di aplikasi **${p.label}**.\n\nSetelah berhasil, aktifkan dengan \`/pengaturan fitur:QRIS bernominal otomatis status:ON\`.\n-# Pemeriksaan otomatis: CRC ✅ · nominal ✅ · merchant & NMID ✅ · baca ulang gambar ✅\n-# Kode: \`${payload.slice(0, 40)}…\``)
                 .setImage(`attachment://${name}`);
             return interaction.reply({ embeds: [embed], files: [new AttachmentBuilder(buffer, { name })], flags: MessageFlags.Ephemeral });
         } catch (e) {
@@ -241,10 +296,10 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
             // 🟡 menunggu dicek -> ✅ sudah dibayar (tetap tampil sampai invoice di-Done / dibatalkan)
             const waiting = await InvoiceRecord.find({ status: 'waiting' }).sort({ proofAt: 1 }).lean();
             const paid = await InvoiceRecord.find({ status: 'paid' }).sort({ paidAt: 1 }).lean();
-            const bukti = (r) => (r.proofUrl ? ` · [bukti](${r.proofUrl})` : '');
+            const bukti = (r) => (r.proofUrl ? ` · [bukti](${r.proofUrl})` : '') + (r.qrisVia && r.qrisVia !== CFG.QRIS_DEFAULT ? ` · QRIS **${qrisProfile(r.qrisVia).label}**` : '');
             const lines = [
                 ...waiting.map(r => `🟡 <#${r.channelId}> · **Rp ${fmt(r.total)}**\n└ ${r.kodeUnik ? `kode ${r.kodeUnik} · ` : ''}<@${r.buyerId}> · <t:${core.ts(r.proofAt)}:R>${bukti(r)}`),
-                ...paid.map(r => `✅ <#${r.channelId}> · **Rp ${fmt(r.total)}** · **Dibayar**\n└ ${r.buyerId ? `<@${r.buyerId}> · ` : ''}<t:${core.ts(r.paidAt || new Date())}:R>`)
+                ...paid.map(r => `✅ <#${r.channelId}> · **Rp ${fmt(r.total)}** · **Dibayar**\n└ ${r.buyerId ? `<@${r.buyerId}> · ` : ''}<t:${core.ts(r.paidAt || new Date())}:R>${r.qrisVia && r.qrisVia !== CFG.QRIS_DEFAULT ? ` · QRIS **${qrisProfile(r.qrisVia).label}**` : ''}`)
             ];
             // Daftar TIDAK dipotong: kalau satu pesan penuh, lanjut ke pesan berikutnya (lanjutan 2, 3, …)
             const chunks = [];
@@ -602,9 +657,11 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
         const ticket = await Ticket.findOne({ channelId });
         let newUsername = null;
+        let usernameChanged = false;
         try { newUsername = interaction.fields.getTextInputValue('username').trim(); } catch (e) {}
         if (newUsername && ticket) {
             const normName = eligible.norm(newUsername);
+            usernameChanged = normName !== ticket.robloxUsername;
             if (ticket.ticketType === 'community' && core.isOn('batas_username') && normName !== ticket.robloxUsername) {
                 const other = await Ticket.findOne({ ticketType: 'community', robloxUsername: normName, channelId: { $ne: channelId } }).lean();
                 if (other) return interaction.editReply({ content: `❌ Username \`${newUsername}\` sudah punya tiket Community aktif: <#${other.channelId}>.` });
@@ -616,7 +673,11 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         if (!updated) return interaction.editReply({ content: '❌ Invoice sudah dibuat, hubungi staf untuk perubahan.' });
         await updateFormFields(interaction.channel, newUsername, robux);
         await refreshDraftMessage(updated, interaction.channel);
-        if (newUsername && ticket?.ticketType === 'community') eligible.postEligibility(interaction.channel, { username: newUsername }).catch(() => {});
+        // cek eligible ulang HANYA kalau username diganti (ubah jumlah Robux saja -> tidak dikirim lagi)
+        if (usernameChanged && ticket?.ticketType === 'community') {
+            eligible.setChannelUsername(channelId, newUsername);
+            eligible.postEligibility(interaction.channel, { username: newUsername }).catch(() => {});
+        }
         return interaction.editReply({ content: '✅ Pesanan diperbarui. Staf akan mengecek sebelum invoice dibuat.' });
     }
 
@@ -654,9 +715,10 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         try {
             if (username) {
                 const ticket = await Ticket.findOne({ channelId: channel.id });
-                if (ticket) { ticket.robloxUsername = eligible.norm(username); await ticket.save(); }
+                const changed = !!ticket && eligible.norm(username) !== ticket.robloxUsername;
+                if (ticket && changed) { ticket.robloxUsername = eligible.norm(username); await ticket.save(); }
                 if (ticket?.ticketType === 'community') eligible.setChannelUsername(channel.id, username);
-                if (ticket?.ticketType === 'community') eligible.postEligibility(channel, { username }).catch(() => {});
+                if (changed && ticket?.ticketType === 'community') eligible.postEligibility(channel, { username }).catch(() => {});
             }
             if (robux) {
                 // War: belum ada invoice di tiket ini -> hitungan War ikut jumlah form yang baru
@@ -681,6 +743,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     }
 
     function start() {
+        loadQrisActive();
         setTimeout(() => { catchUpProofs().catch(() => {}); scheduleVerifPanel(); }, 25000);
         setTimeout(() => { flushPing().catch(() => {}); }, 30000);
         setInterval(() => { cleanupStale().catch(() => {}); }, 30 * 60 * 1000);
@@ -688,7 +751,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
 
     return {
         start, prepareInvoice, applyKodeToEmbed, onInvoiceDone, onInvoiceCancelled, getRecord, afterMainInvoice,
-        buildQrisPayment, qrisTest, onTicketMessage, rebuildVerifPanel, scheduleVerifPanel, flushPing, catchUpProofs, cleanupStale,
+        buildQrisPayment, buildStaticQrisPayment, handleQrisSwitch, qrisProfile, getQrisActive: () => qrisActive, qrisTest, onTicketMessage, rebuildVerifPanel, scheduleVerifPanel, flushPing, catchUpProofs, cleanupStale,
         createDraft, markDraftUsed, handleDraftButton, handleDraftModal, onFormEdited, onChannelDelete, onMessageDelete,
         createInvoiceFromDraft, paidButton, handlePaidButton, setOnWaiting, setPlanButton, syncFormWithInvoices, updateFormFields, setOnRobuxChanged, priceFor, parseRobux, parseRobuxStrict, robuxFormText, parseType, totalFromEmbed, isImage
     };

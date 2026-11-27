@@ -1883,6 +1883,12 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // =====================================================================
 // Dipakai invoice: kalau koneksi ke Discord putus/lambat sesaat, aksi diulang otomatis.
 // Error yang PERMANEN (pesan sudah dihapus, interaksi kadaluarsa, tidak ada izin) tidak diulang.
+// Penambahan uang ATOMIK di database ($inc): tidak ada "baca -> tambah -> simpan" yang bisa saling menimpa
+const INC_OPTS = { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true };
+const addSpend = (userId, amount) => User.findOneAndUpdate({ userId }, { $inc: { uangMasuk: amount } }, INC_OPTS);
+const addStoreIncome = (amount) => Store.findOneAndUpdate({ storeId: 'VIBEBLOX_FINANCE' }, { $inc: { totalUangMasuk: amount } }, INC_OPTS);
+const addPartnerIncome = (partnerId, amount) => Partner.findOneAndUpdate({ partnerId }, { $inc: { totalUangMasuk: amount } }, INC_OPTS);
+
 async function discordRetry(fn, tries = 3) {
     let lastErr;
     for (let attempt = 1; attempt <= tries; attempt++) {
@@ -2961,7 +2967,7 @@ async function buildPanelStockPages() {
         } else {
             totalPending += p.pending;
             if (!p.ok) anyPendingFailed = true;
-            communityLines.push(`└ ⏳ Pending: \`${fmt(p.pending)} Robux\`${p.ok ? '' : ' *(data lama)*'}`);
+            communityLines.push(`└ ⏳ Pending: \`${fmt(p.pending)} ${FX ? 'R$' : 'Robux'}\`${p.ok ? '' : ' *(data lama)*'}`);
             if (p.refundedCount > 0) {
                 const refundAmt = p.refundedAmount > 0 ? ` · ${fmt(p.refundedAmount)} Robux` : '';
                 communityLines.push(`└ *↩️ ${p.refundedCount}x dana dikembalikan${refundAmt}*`);
@@ -4019,8 +4025,9 @@ client.on('interactionCreate', async (interaction) => {
                     embedPay.setColor(0x00AED6).setTitle('💚 Pembayaran GoPay VibeBlox').addFields({ name: '👤 Atas Nama', value: '**Muhammad Ikhsan Fadillah**' }, { name: '📱 Nomor GoPay', value: '**08119931329**' }, { name: '💳 Platform', value: '**GoPay**' }).setFooter({ text: 'VibeBlox Payment' });
                 }
 
-                // QRIS bernominal otomatis (kalau aktif & lolos semua pemeriksaan), selain itu QRIS statis lama
-                const fxQris = (action === 'qris' && FX) ? await FX.buildQrisPayment(interaction.message) : null;
+                // QRIS bernominal otomatis (kalau aktif & lolos semua pemeriksaan), selain itu QRIS statis dari QRIS yang sedang aktif
+                let fxQris = (action === 'qris' && FX) ? await FX.buildQrisPayment(interaction.message) : null;
+                if (action === 'qris' && FX && !fxQris) fxQris = await FX.buildStaticQrisPayment();
                 await interaction.followUp(fxQris || { embeds: [embedPay] });
 
                 const newComponents = interaction.message.components.map(row => {
@@ -4227,29 +4234,25 @@ client.on('interactionCreate', async (interaction) => {
 
                 if (FX) {
                     const fxRec = await FX.bayar.getRecord(msgIdPart);
-                    const fxBegin = await FX.beginDone({
+                    // Kunci + klaim ATOMIK: uang hanya ditambahkan oleh 1 proses, walau Done ditekan berkali-kali / server lambat
+                    const fxLock = await FX.lockDone({
                         key: fxKey, source: 'invoice', buyerId: targetUserId, amount: totalHarga, robux: amountRobux,
                         type: typeValue, method, category: `${typeNames[typeValue] || typeValue} - ${methodNames[method] || method}`,
-                        sumber: 'utama', channel: interaction.channel, staffId: interaction.user.id, kodeUnik: fxRec?.kodeUnik || 0
+                        sumber: 'utama', channel: interaction.channel, staffId: interaction.user.id, kodeUnik: fxRec?.kodeUnik || 0,
+                        qrisVia: method === 'qris' ? (fxRec?.qrisVia || null) : null
                     });
-                    if (fxBegin?.duplicate) {
-                        fxMoneyCounted = true; // jangan hapus catatan lama
-                        await interaction.editReply({ content: FX.duplicateDoneMessage(fxBegin.existing) });
+                    if (!fxLock?.go) {
+                        fxMoneyCounted = true; // kunci TIDAK dihapus (sudah dihitung, atau bisa dilanjutkan saat Done ditekan lagi)
+                        await interaction.editReply({ content: fxLock?.stop || '❌ Transaksi belum dicatat. Coba Done lagi.' });
+                        if (fxLock?.retry) await reEnableDone(); // database lambat -> tombol Done bisa ditekan lagi
                         return;
                     }
                 }
 
-                // EKSEKUSI DATABASE
-                let userData = await User.findOne({ userId: targetUserId });
-                if (!userData) userData = new User({ userId: targetUserId });
-                userData.uangMasuk += totalHarga;
-                await userData.save();
+                // EKSEKUSI DATABASE (penambahan ATOMIK: 2 invoice pembeli yang sama di-Done bersamaan tetap terhitung dua-duanya)
+                const userData = await addSpend(targetUserId, totalHarga);
                 fxMoneyCounted = true; // uang pembeli sudah bertambah -> jangan sampai bisa dihitung 2x
-
-                let storeData = await Store.findOne({ storeId: 'VIBEBLOX_FINANCE' });
-                if (!storeData) storeData = new Store({ storeId: 'VIBEBLOX_FINANCE' });
-                storeData.totalUangMasuk += totalHarga;
-                await storeData.save();
+                await addStoreIncome(totalHarga);
 
                 const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
                 await updateSpenderRoles(targetMember, userData);
@@ -4518,29 +4521,25 @@ client.on('interactionCreate', async (interaction) => {
 
                 // --- FITUR: kunci anti dobel + catatan transaksi ---
                 if (FX) {
-                    const fxBegin = await FX.beginDone({
+                    const fxLock = await FX.lockDone({
                         key: fxKey, source: 'partner', buyerId: targetUserId, amount: totalHarga, robux: amountRobux || null,
                         type: typeValue, category: typeValue, sumber: 'partner', channel: interaction.channel,
                         staffId: interaction.user.id, partnerId: interaction.user.id
                     });
-                    if (fxBegin?.duplicate) {
-                        fxMoneyCounted = true;
-                        return await interaction.editReply({ content: FX.duplicateDoneMessage(fxBegin.existing) });
+                    if (!fxLock?.go) {
+                        fxMoneyCounted = true; // kunci TIDAK dihapus
+                        await interaction.editReply({ content: fxLock?.stop || '❌ Transaksi belum dicatat. Coba Done lagi.' });
+                        if (fxLock?.retry) await reEnableDonePartner();
+                        return;
                     }
                 }
 
-                // 1. UPDATE USER SPENDING
-                let userData = await User.findOne({ userId: targetUserId });
-                if (!userData) userData = new User({ userId: targetUserId });
-                userData.uangMasuk += totalHarga;
-                await userData.save();
+                // 1. UPDATE USER SPENDING (atomik)
+                const userData = await addSpend(targetUserId, totalHarga);
                 fxMoneyCounted = true; // uang pembeli sudah bertambah -> jangan sampai bisa dihitung 2x
 
-                // 2. UPDATE KEUANGAN PARTNER
-                let partnerData = await Partner.findOne({ partnerId: interaction.user.id });
-                if (!partnerData) partnerData = new Partner({ partnerId: interaction.user.id });
-                partnerData.totalUangMasuk += totalHarga;
-                await partnerData.save();
+                // 2. UPDATE KEUANGAN PARTNER (atomik)
+                const partnerData = await addPartnerIncome(interaction.user.id, totalHarga);
 
                 const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
                 await updateSpenderRoles(targetMember, userData);
@@ -4768,6 +4767,10 @@ client.on('interactionCreate', async (interaction) => {
         }
 
         await interaction.deferReply();
+
+        // QRIS yang sedang aktif (DANA / ShopeePay), gambar dibuat bot dari kode QRIS asli
+        const fxStatic = FX ? await FX.buildStaticQrisPayment() : null;
+        if (fxStatic) return interaction.editReply(fxStatic);
 
         const qrisEmbed = new EmbedBuilder()
             .setColor(0x4F4580)

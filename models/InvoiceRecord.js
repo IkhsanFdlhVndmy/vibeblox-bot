@@ -17,7 +17,8 @@ const InvoiceRecordSchema = new mongoose.Schema({
     proofAt: { type: Date, default: null },
     proofMessageId: { type: String, default: null },
     proofUrl: { type: String, default: null },
-    closedAt: { type: Date, default: null }
+    closedAt: { type: Date, default: null },
+    qrisVia: { type: String, default: null }       // QRIS bernominal yang dikirim ke pembeli: dana | shopee (cek mutasi di sana)
 }, { timestamps: true });
 
 // Kode unik tidak boleh sama di antara invoice yang masih aktif

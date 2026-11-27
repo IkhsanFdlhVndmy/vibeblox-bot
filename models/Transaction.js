@@ -21,6 +21,10 @@ const TransactionSchema = new mongoose.Schema({
     kodeUnik: { type: Number, default: 0 },
     isPreOrder: { type: Boolean, default: false },
     poOutstanding: { type: Boolean, default: false },     // PO sudah dibayar tapi Robux belum terkirim
+    // Done invoice: false = kunci dibuat, uang BELUM ditambahkan; true = sudah diklaim & dihitung.
+    // (catatan lama/manual tidak punya field ini = dianggap sudah dihitung)
+    counted: { type: Boolean },
+    qrisVia: { type: String, default: null },              // metode QRIS: dana | shopee (QR bernominal yang dikirim ke pembeli)
     legacy: { type: Boolean, default: false },            // hasil impor dari log lama
     note: { type: String, default: null },
     createdAt: { type: Date, default: Date.now, index: true }
