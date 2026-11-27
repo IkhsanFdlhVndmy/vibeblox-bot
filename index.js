@@ -4095,13 +4095,9 @@ client.on('interactionCreate', async (interaction) => {
                 // Step 1: Langsung Pilih Metode Pembayaran (ephemeral)
                 const typeNames = { 'community': 'Community', 'gamepass_after': 'Gamepass After', 'gamepass_before': 'Gamepass Before', 'gig': 'GIG', 'vilog': 'Vilog', 'robux_plus': 'Robux Plus' };
 
-                // QRIS dipecah per penyedia: staf memilih ke QRIS mana uangnya MASUK (dilihat dari mutasi) -> laporan akurat
                 const payRow = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder().setCustomId(`invf_pay_qrisdana_${typeValue}_${msgId}`).setLabel('QRIS DANA').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`invf_pay_qrisshopee_${typeValue}_${msgId}`).setLabel('QRIS ShopeePay').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`invf_pay_bca_${typeValue}_${msgId}`).setLabel('BCA').setStyle(ButtonStyle.Secondary)
-                );
-                const payRow2 = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(`invf_pay_qris_${typeValue}_${msgId}`).setLabel('QRIS').setStyle(ButtonStyle.Secondary),
+                    new ButtonBuilder().setCustomId(`invf_pay_bca_${typeValue}_${msgId}`).setLabel('BCA').setStyle(ButtonStyle.Secondary),
                     new ButtonBuilder().setCustomId(`invf_pay_dana_${typeValue}_${msgId}`).setLabel('Dana').setStyle(ButtonStyle.Secondary),
                     new ButtonBuilder().setCustomId(`invf_pay_gopay_${typeValue}_${msgId}`).setLabel('GoPay').setStyle(ButtonStyle.Secondary),
                     new ButtonBuilder().setCustomId(`invf_pay_lainnya_${typeValue}_${msgId}`).setLabel('Lainnya').setStyle(ButtonStyle.Secondary)
@@ -4113,7 +4109,7 @@ client.on('interactionCreate', async (interaction) => {
                 const payEmbed = new EmbedBuilder().setColor(0x4F4580).setTitle('💳 Pilih Metode Pembayaran')
                     .setDescription(`Tipe: **${typeNames[typeValue] || typeValue}**\nPilih metode pembayaran:`);
 
-                await interaction.followUp({ embeds: [payEmbed], components: [payRow, payRow2, cancelRow2], flags: MessageFlags.Ephemeral });
+                await interaction.followUp({ embeds: [payEmbed], components: [payRow, cancelRow2], flags: MessageFlags.Ephemeral });
             } catch (err) {
                 console.error("Invoice Done error:", err.message);
                 isUpdating.delete(`inv_done_${msgId}`);
@@ -4184,7 +4180,7 @@ client.on('interactionCreate', async (interaction) => {
             const methodNames = { 'qris': 'QRIS', 'qrisdana': 'QRIS DANA', 'qrisshopee': 'QRIS ShopeePay', 'bca': 'BCA', 'dana': 'Dana', 'gopay': 'GoPay', 'lainnya': 'Lainnya' };
 
             const confirmEmbed = new EmbedBuilder().setColor(0xFEE75C).setTitle('⚠️ Konfirmasi')
-                .setDescription(`Tipe: **${typeNames[typeValue] || typeValue}**\nMetode: **${methodNames[method] || method}**\n\nApakah kamu yakin ingin menyelesaikan invoice ini?`);
+                .setDescription(`Tipe: **${typeNames[typeValue] || typeValue}**\nMetode: **${method === 'qris' && FX ? `QRIS ${FX.bayar.qrisProfile().label}` : (methodNames[method] || method)}**\n\nApakah kamu yakin ingin menyelesaikan invoice ini?`);
 
             const confirmRow = new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId(`invf_confirm_yes_${method}_${typeValue}_${invoiceMsgId}`).setLabel('✅ Yakin').setStyle(ButtonStyle.Success),
@@ -4200,10 +4196,13 @@ client.on('interactionCreate', async (interaction) => {
             const withoutPrefix = customId.replace('invf_confirm_yes_', '');
             const msgIdPart = invoiceMsgId;
             const beforeMsgId = withoutPrefix.substring(0, withoutPrefix.lastIndexOf('_'));
-            const methodPick = beforeMsgId.substring(0, beforeMsgId.indexOf('_'));
-            // QRIS DANA / QRIS ShopeePay -> metode tetap 'qris' (riwayat & laporan lama tetap cocok) + penyedianya dicatat
-            const qrisPick = { qrisdana: 'dana', qrisshopee: 'shopee' }[methodPick] || null;
+            let methodPick = beforeMsgId.substring(0, beforeMsgId.indexOf('_'));
+            // Metode QRIS -> dicatat QRIS yang SEDANG AKTIF saat Done (DANA / ShopeePay, diganti lewat /qrisdana & /qrisshopee)
+            // (tombol "QRIS DANA"/"QRIS ShopeePay" versi sebentar yang mungkin masih terbuka tetap diterima)
+            let qrisPick = { qrisdana: 'dana', qrisshopee: 'shopee' }[methodPick] || null;
             const method = qrisPick ? 'qris' : methodPick;
+            if (method === 'qris' && !qrisPick && FX) { try { qrisPick = FX.bayar.getQrisActive(); } catch (e) { qrisPick = null; } }
+            if (qrisPick) methodPick = `qris${qrisPick}`; // label log #store-finance: "QRIS DANA" / "QRIS ShopeePay"
             const typeValue = beforeMsgId.substring(beforeMsgId.indexOf('_') + 1);
 
             const typeNames = { 'community': 'Community', 'gamepass_after': 'Gamepass After', 'gamepass_before': 'Gamepass Before', 'gig': 'GIG', 'vilog': 'Vilog', 'robux_plus': 'Robux Plus' };
@@ -4267,7 +4266,7 @@ client.on('interactionCreate', async (interaction) => {
                         key: fxKey, source: 'invoice', buyerId: targetUserId, amount: totalHarga, robux: amountRobux,
                         type: typeValue, method, category: `${typeNames[typeValue] || typeValue} - ${methodNames[methodPick] || methodPick}`,
                         sumber: 'utama', channel: interaction.channel, staffId: interaction.user.id, kodeUnik: fxRec?.kodeUnik || 0,
-                        qrisVia: qrisPick // dipilih staf saat Done (bukan dari QR yang sekadar dikirim)
+                        qrisVia: qrisPick // QRIS yang aktif saat Done
                     });
                     if (!fxLock?.go) {
                         fxMoneyCounted = true; // kunci TIDAK dihapus (sudah dihitung, atau bisa dilanjutkan saat Done ditekan lagi)
