@@ -61,29 +61,45 @@ module.exports = function createRiwayat(ctx, core) {
             return { ok: false, error: e.message };
         }
     }
-    // Klaim ATOMIK: hanya 1 proses yang bisa mengubah counted false -> true. Yang berhasil klaim = yang menambah uang.
-    // (true = berhasil, false = sudah diklaim proses lain / sudah dihitung). Error database dilempar ke pemanggil.
-    async function claimDone(key) {
-        const r = await Transaction.findOneAndUpdate({ key, counted: false }, { $set: { counted: true } }, { returnDocument: 'after' }).lean();
-        return !!r;
-    }
-    // Kunci + klaim untuk tombol Done. Return { go: true } atau { stop: '<pesan>', retry: bool }
+    // ---- Kunci Done ----
+    // 1 invoice hanya diproses 1 alur dalam satu waktu (bot berjalan di 1 proses). Catatan transaksi:
+    //   counted:false = sedang/belum selesai (tidak tampil di riwayat & laporan), counted:true = selesai.
+    // Penambahan uang memakai "cap" nomor invoice (doneKeys) -> Done ulang setelah error/timeout TIDAK pernah dobel.
+    const running = new Set();
     async function lockDone(rec, dupMessage) {
-        const DB_BUSY = '❌ Database sedang lambat/bermasalah — transaksi **BELUM dicatat** & uang **belum ditambahkan**. Tunggu sebentar lalu tekan **Done** lagi.';
-        const b = await beginDone(rec);
-        if (b.error) return { stop: DB_BUSY, retry: true };
-        // Sudah ada catatan: hanya boleh dilanjutkan kalau uangnya TERBUKTI belum dihitung (counted === false)
-        if (b.duplicate && b.existing?.counted !== false) return { stop: dupMessage(b.existing) };
+        const DB_BUSY = '❌ Database sedang lambat/bermasalah — transaksi **BELUM selesai dicatat**. Tunggu sebentar lalu tekan **Done** lagi (aman, tidak akan terhitung dua kali).';
+        if (running.has(rec.key)) return { stop: '⏳ Invoice ini sedang diproses (Done ditekan lebih dari sekali). Tunggu sebentar ya.' };
+        running.add(rec.key);
+        let keep = false;
         try {
-            if (!(await claimDone(rec.key))) {
-                const ex = await Transaction.findOne({ key: rec.key }).lean().catch(() => null);
-                return { stop: dupMessage(ex) };
-            }
-        } catch (e) {
-            console.error('[RIWAYAT] Gagal klaim transaksi:', e.message);
-            return { stop: DB_BUSY, retry: true };
+            const b = await beginDone(rec);
+            if (b.error) return { stop: DB_BUSY, retry: true };
+            // Sudah selesai sebelumnya (atau catatan lama tanpa penanda) -> jangan diproses lagi
+            if (b.duplicate && b.existing?.counted !== false) return { stop: dupMessage(b.existing) };
+            keep = true;
+            return { go: true, resumed: !!b.duplicate };
+        } finally {
+            if (!keep) running.delete(rec.key);
         }
-        return { go: true };
+    }
+    function releaseDone(key) { running.delete(key); }
+    // Tandai selesai (dicoba ulang; kalau tetap gagal, diperbaiki otomatis oleh repairDone)
+    async function finishDone(key) {
+        for (let i = 0; i < 3; i++) {
+            try { await Transaction.updateOne({ key }, { $set: { counted: true } }); return true; }
+            catch (e) { await new Promise(r => setTimeout(r, 1000 * (i + 1))); }
+        }
+        console.error('[RIWAYAT] Gagal menandai transaksi selesai (diperbaiki otomatis nanti):', key);
+        return false;
+    }
+    // Perbaikan otomatis: catatan "belum selesai" yang uangnya TERBUKTI sudah masuk (ada cap di data pembeli) -> selesai
+    async function repairDone() {
+        const list = await Transaction.find({ counted: false, createdAt: { $lt: new Date(Date.now() - 2 * 60 * 1000) } }).lean().catch(() => []);
+        for (const t of list) {
+            if (running.has(t.key) || !t.buyerId) continue;
+            const applied = await User.exists({ userId: t.buyerId, doneKeys: t.key }).catch(() => null);
+            if (applied) await Transaction.updateOne({ key: t.key, counted: false }, { $set: { counted: true } }).catch(() => {});
+        }
     }
     async function abortDone(key) {
         await Transaction.deleteOne({ key }).catch(e => console.error('[RIWAYAT] Gagal batalkan catatan:', e.message));
@@ -310,5 +326,5 @@ module.exports = function createRiwayat(ctx, core) {
         return interaction.editReply(await buildRiwayat(user, parseInt(pageStr, 10) || 1, staff));
     }
 
-    return { beginDone, claimDone, lockDone, abortDone, recordManual, recordExpense, runImport, parseLegacy, handleCommand, handleButton, buildRiwayat, isPO, TYPE_LABEL, METHOD_LABEL };
+    return { beginDone, lockDone, releaseDone, finishDone, repairDone, abortDone, recordManual, recordExpense, runImport, parseLegacy, handleCommand, handleButton, buildRiwayat, isPO, TYPE_LABEL, METHOD_LABEL };
 };

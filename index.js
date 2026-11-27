@@ -1883,11 +1883,26 @@ const sleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
 // =====================================================================
 // Dipakai invoice: kalau koneksi ke Discord putus/lambat sesaat, aksi diulang otomatis.
 // Error yang PERMANEN (pesan sudah dihapus, interaksi kadaluarsa, tidak ada izin) tidak diulang.
-// Penambahan uang ATOMIK di database ($inc): tidak ada "baca -> tambah -> simpan" yang bisa saling menimpa
-const INC_OPTS = { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true };
-const addSpend = (userId, amount) => User.findOneAndUpdate({ userId }, { $inc: { uangMasuk: amount } }, INC_OPTS);
-const addStoreIncome = (amount) => Store.findOneAndUpdate({ storeId: 'VIBEBLOX_FINANCE' }, { $inc: { totalUangMasuk: amount } }, INC_OPTS);
-const addPartnerIncome = (partnerId, amount) => Partner.findOneAndUpdate({ partnerId }, { $inc: { totalUangMasuk: amount } }, INC_OPTS);
+// Penambahan uang ATOMIK + "cap" nomor invoice (doneKeys):
+//  - $inc di database: 2 invoice pembeli yang sama di-Done bersamaan tidak saling menimpa
+//  - cap invoice: penambahan untuk invoice yang SAMA hanya terjadi 1x, walau Done diulang setelah error/timeout
+async function incOnce(Model, filter, field, amount, key, keep) {
+    const upd = { $inc: { [field]: amount }, $push: { doneKeys: { $each: [key], $slice: -keep } } };
+    for (let attempt = 0; attempt < 3; attempt++) {
+        const doc = await Model.findOneAndUpdate({ ...filter, doneKeys: { $ne: key } }, upd, { returnDocument: 'after' });
+        if (doc) return doc;                                        // ditambahkan sekarang
+        const cur = await Model.findOne(filter);
+        if (cur && (cur.doneKeys || []).includes(key)) return cur; // SUDAH pernah ditambahkan untuk invoice ini -> tidak dobel
+        if (!cur) {
+            try { await Model.create({ ...filter, [field]: 0 }); } // data belum ada (pembeli/partner baru) -> buat, lalu ulangi
+            catch (e) { if (e?.code !== 11000) throw e; }          // dibuat proses lain bersamaan -> ulangi saja
+        }
+    }
+    throw new Error(`Gagal menambah ${field} (${key})`);
+}
+const addSpend = (key, userId, amount) => incOnce(User, { userId }, 'uangMasuk', amount, key, 300);
+const addStoreIncome = (key, amount) => incOnce(Store, { storeId: 'VIBEBLOX_FINANCE' }, 'totalUangMasuk', amount, key, 1000);
+const addPartnerIncome = (key, partnerId, amount) => incOnce(Partner, { partnerId }, 'totalUangMasuk', amount, key, 300);
 
 async function discordRetry(fn, tries = 3) {
     let lastErr;
@@ -4028,6 +4043,11 @@ client.on('interactionCreate', async (interaction) => {
                 // QRIS bernominal otomatis (kalau aktif & lolos semua pemeriksaan), selain itu QRIS statis dari QRIS yang sedang aktif
                 let fxQris = (action === 'qris' && FX) ? await FX.buildQrisPayment(interaction.message) : null;
                 if (action === 'qris' && FX && !fxQris) fxQris = await FX.buildStaticQrisPayment();
+                if (action === 'qris' && FX && !fxQris) {
+                    // QRIS aktif belum bisa dipastikan (database sedang lambat) -> JANGAN tampilkan QRIS yang mungkin salah
+                    await interaction.followUp({ content: '⏳ QRIS sedang dimuat. Tekan tombol **QRIS** lagi sebentar ya.', flags: MessageFlags.Ephemeral });
+                    return; // tombol QRIS tetap aktif
+                }
                 await interaction.followUp(fxQris || { embeds: [embedPay] });
 
                 const newComponents = interaction.message.components.map(row => {
@@ -4203,6 +4223,7 @@ client.on('interactionCreate', async (interaction) => {
             // --- FITUR: kunci anti dobel (1 invoice hanya bisa tercatat 1x) + catatan transaksi untuk /riwayat & laporan ---
             const fxKey = `inv:${msgIdPart}`;
             let fxMoneyCounted = false;
+            let fxHeld = false; // kunci invoice dipegang alur INI (hanya pemegang yang boleh melepas)
             try {
                 const invoiceMsg = await interaction.channel.messages.fetch(msgIdPart);
                 const invoiceEmbed = invoiceMsg.embeds[0];
@@ -4254,12 +4275,14 @@ client.on('interactionCreate', async (interaction) => {
                         if (fxLock?.retry) await reEnableDone(); // database lambat -> tombol Done bisa ditekan lagi
                         return;
                     }
+                    fxHeld = true;
                 }
 
                 // EKSEKUSI DATABASE (penambahan ATOMIK: 2 invoice pembeli yang sama di-Done bersamaan tetap terhitung dua-duanya)
-                const userData = await addSpend(targetUserId, totalHarga);
+                const userData = await addSpend(fxKey, targetUserId, totalHarga);
                 fxMoneyCounted = true; // uang pembeli sudah bertambah -> jangan sampai bisa dihitung 2x
-                await addStoreIncome(totalHarga);
+                await addStoreIncome(fxKey, totalHarga);
+                if (FX) await FX.finishDone(fxKey); // transaksi selesai -> tampil di riwayat & laporan
 
                 const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
                 await updateSpenderRoles(targetMember, userData);
@@ -4387,8 +4410,8 @@ client.on('interactionCreate', async (interaction) => {
 
             } catch (err) {
                 console.error("Invoice confirm error:", err.message);
-                if (FX && !fxMoneyCounted) FX.abortDone(fxKey); // uang belum tercatat -> boleh di-Done ulang
-                await interaction.editReply({ content: '❌ Terjadi error saat memproses invoice.' });
+                // catatan TIDAK dihapus: Done ulang melanjutkan (penambahan uang ber-cap invoice -> tidak mungkin dobel)
+                await interaction.editReply({ content: '❌ Terjadi error saat memproses invoice. Tekan **Done** lagi (aman, tidak akan terhitung dua kali).' });
                 try {
                     const invoiceMsg = await interaction.channel.messages.fetch(msgIdPart);
                     const origComponents = invoiceMsg.components.map(row => {
@@ -4404,6 +4427,7 @@ client.on('interactionCreate', async (interaction) => {
                 } catch(e) {}
             } finally {
                 isUpdating.delete(`inv_done_${msgIdPart}`);
+                if (FX && fxHeld) FX.releaseDone(fxKey);
             }
             return;
         }
@@ -4510,6 +4534,7 @@ client.on('interactionCreate', async (interaction) => {
 
             const fxKey = `pinv:${invoiceMsgId}`;
             let fxMoneyCounted = false;
+            let fxHeld = false; // kunci invoice dipegang alur INI (hanya pemegang yang boleh melepas)
             try {
                 const invoiceMsg = await interaction.channel.messages.fetch(invoiceMsgId);
                 const invoiceEmbed = invoiceMsg.embeds[0];
@@ -4539,14 +4564,16 @@ client.on('interactionCreate', async (interaction) => {
                         if (fxLock?.retry) await reEnableDonePartner();
                         return;
                     }
+                    fxHeld = true;
                 }
 
                 // 1. UPDATE USER SPENDING (atomik)
-                const userData = await addSpend(targetUserId, totalHarga);
+                const userData = await addSpend(fxKey, targetUserId, totalHarga);
                 fxMoneyCounted = true; // uang pembeli sudah bertambah -> jangan sampai bisa dihitung 2x
 
                 // 2. UPDATE KEUANGAN PARTNER (atomik)
-                const partnerData = await addPartnerIncome(interaction.user.id, totalHarga);
+                await addPartnerIncome(fxKey, interaction.user.id, totalHarga);
+                if (FX) await FX.finishDone(fxKey);
 
                 const targetMember = await interaction.guild.members.fetch(targetUserId).catch(() => null);
                 await updateSpenderRoles(targetMember, userData);
@@ -4604,10 +4631,11 @@ client.on('interactionCreate', async (interaction) => {
 
             } catch (err) {
                 console.error("Partner Invoice error:", err);
-                if (FX && !fxMoneyCounted) FX.abortDone(fxKey);
-                await interaction.editReply({ content: '❌ Terjadi error sistem.' });
+                await interaction.editReply({ content: '❌ Terjadi error sistem. Tekan **Done** lagi (aman, tidak akan terhitung dua kali).' });
+                await reEnableDonePartner();
             } finally {
                 isUpdating.delete(`pinv_done_${invoiceMsgId}`);
+                if (FX && fxHeld) FX.releaseDone(fxKey);
             }
             return;
         }
@@ -4778,6 +4806,7 @@ client.on('interactionCreate', async (interaction) => {
         // QRIS yang sedang aktif (DANA / ShopeePay), gambar dibuat bot dari kode QRIS asli
         const fxStatic = FX ? await FX.buildStaticQrisPayment() : null;
         if (fxStatic) return interaction.editReply(fxStatic);
+        if (FX) return interaction.editReply({ content: '⏳ QRIS sedang dimuat (database lambat). Coba /qris lagi sebentar.' });
 
         const qrisEmbed = new EmbedBuilder()
             .setColor(0x4F4580)

@@ -148,6 +148,8 @@ module.exports = function setupFitur(ctx) {
             try { return await riwayat.lockDone(rec, (ex) => FX.duplicateDoneMessage(ex)); }
             catch (e) { console.error('[FITUR] lockDone:', e.message); return { stop: '❌ Database sedang bermasalah — transaksi **BELUM dicatat**. Tekan **Done** lagi sebentar lagi.', retry: true }; }
         },
+        releaseDone: (key) => { try { riwayat.releaseDone(key); } catch (e) {} },
+        finishDone: safe('finishDone', (key) => riwayat.finishDone(key)),
         abortDone: safe('abortDone', (key) => riwayat.abortDone(key)),
         afterDone: safe('afterDone', async ({ kind, channel, invoiceMessageId, type, buyerId, robux }) => {
             core.stat('transaksi_selesai');
@@ -308,6 +310,7 @@ module.exports = function setupFitur(ctx) {
             bayar.start();
             payout.start();
             ops.start(mongoose);
+            setInterval(() => { riwayat.repairDone().catch(() => {}); }, 5 * 60 * 1000); // catatan Done yang belum ditandai selesai
             health.start();
             war.boot();
             const runImport = () => riwayat.runImport().catch(() => {});

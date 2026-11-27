@@ -117,16 +117,22 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     // ---------------- QRIS aktif (utama DANA / cadangan ShopeePay) ----------------
     let qrisActive = CFG.QRIS_DEFAULT;
     const qrisProfile = (key = qrisActive) => CFG.QRIS_PROFILES[key] || CFG.QRIS_PROFILES[CFG.QRIS_DEFAULT];
+    // Pilihan QRIS tersimpan di database. Kalau gagal dibaca saat bot nyala, dicoba lagi (tiap 30 dtk & sebelum QR dibuat)
+    // -> bot TIDAK diam-diam kembali ke DANA saat yang aktif sebenarnya ShopeePay.
+    let qrisLoaded = false;
     async function loadQrisActive() {
         try {
             const v = await core.getState('qris_active', CFG.QRIS_DEFAULT);
             if (CFG.QRIS_PROFILES[v]) qrisActive = v;
-        } catch (e) { console.error('[QRIS] Gagal baca QRIS aktif (pakai DANA):', e.message); }
+            qrisLoaded = true;
+        } catch (e) { console.error('[QRIS] Gagal baca QRIS aktif (dicoba lagi):', e.message); }
     }
+    async function ensureQrisLoaded() { if (!qrisLoaded) await loadQrisActive(); return qrisLoaded; }
     async function setQrisActive(key) {
         if (!CFG.QRIS_PROFILES[key]) throw new Error('QRIS tidak dikenal');
         await core.setState('qris_active', key); // simpan dulu -> kalau gagal, QRIS aktif TIDAK berubah
         qrisActive = key;
+        qrisLoaded = true;
     }
     // /qrisdana & /qrisshopee
     async function handleQrisSwitch(interaction, key) {
@@ -145,6 +151,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     }
     // Gambar QRIS STATIS dari QRIS aktif (untuk /qris & tombol QRIS saat QR bernominal tidak dipakai)
     async function buildStaticQrisPayment(description) {
+        if (!(await ensureQrisLoaded())) return null; // belum tahu QRIS mana yang aktif -> jangan tebak
         const p = qrisProfile();
         const key = qrisActive;
         try {
@@ -173,6 +180,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
                 console.error(`[QRIS] Nominal invoice (${amount}) beda dengan data (${rec.total}) -> pakai QRIS statis`);
                 return null;
             }
+            if (!(await ensureQrisLoaded())) return null; // belum tahu QRIS mana yang aktif -> jangan tebak
             const key = qrisActive; // dikunci di awal: 1 QR = 1 QRIS, walau QRIS aktif diganti di tengah jalan
             const p = qrisProfile(key);
             const { buffer } = await QR.makeQris(p.payload, amount, p.nmid, p.merchant);
@@ -743,6 +751,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
 
     function start() {
         loadQrisActive();
+        const qt = setInterval(() => { if (qrisLoaded) clearInterval(qt); else loadQrisActive(); }, 30 * 1000);
         setTimeout(() => { catchUpProofs().catch(() => {}); scheduleVerifPanel(); }, 25000);
         setTimeout(() => { flushPing().catch(() => {}); }, 30000);
         setInterval(() => { cleanupStale().catch(() => {}); }, 30 * 60 * 1000);
