@@ -127,6 +127,9 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     // invoice BARU di tiket: lepas "-done" & "-ver" (belum dibayar / belum selesai) -> 1x ganti nama saja
     const nameForNewInvoice = (name) => name.replace(/-done$/, '').replace(VER_TAG, '');
     const verInflight = new Map();   // channelId -> ganti nama yang sedang menunggu Discord (tidak ditumpuk)
+    // invoice baru baru saja dibuat (datanya belum tentu tersimpan) -> jangan tambahkan "-ver" dulu
+    const verHold = new Map();       // channelId -> sampai kapan
+    function holdVer(channelId, ms = 3 * 60 * 1000) { verHold.set(channelId, Date.now() + ms); }
     const verPending = new Set();    // channel yang namanya belum sesuai -> dicoba lagi
     async function wantVer(channelId) {
         const rec = await InvoiceRecord.findOne({ channelId, status: { $ne: 'cancelled' }, messageId: { $not: /^tmp:/ } }).sort({ createdAt: -1 }).lean();
@@ -138,6 +141,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         if (!ch || typeof ch.setName !== 'function') { verPending.delete(channelId); return; }
         let want;
         try { want = await wantVer(channelId); } catch (e) { verPending.add(channelId); return; } // database lambat -> nanti
+        if (want && (verHold.get(channelId) || 0) > Date.now()) { verPending.add(channelId); return; } // tunggu invoice baru tersimpan
         const target = nameWithVer(ch.name, want);
         if (target === ch.name) { verPending.delete(channelId); return; }
         verPending.add(channelId); // dianggap belum beres sampai Discord benar-benar mengganti nama
@@ -283,6 +287,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         }
         if (!rec || !['open', 'waiting'].includes(rec.status)) return interaction.reply({ content: rec?.status === 'paid' ? '✅ Sudah ditandai dibayar.' : '❌ Invoice ini sudah selesai / dibatalkan.', flags: MessageFlags.Ephemeral });
         await InvoiceRecord.updateOne({ _id: rec._id }, { $set: { status: 'paid', paidAt: new Date(), paidBy: interaction.user.id } });
+        verHold.delete(interaction.channel.id); // invoice ini memang sudah dibayar -> boleh langsung "-ver"
         syncVerName(interaction.channel.id).catch(() => {}); // tiket ditandai "-ver" (dicoba lagi otomatis kalau tertahan Discord)
         const done = /^✅/.test(msg?.embeds?.[0]?.footer?.text || '');
         const components = (msg?.components || []).map(row => {
@@ -585,6 +590,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         try { msgId = (await h.discordRetry(() => interaction.fetchReply())).id; }
         catch (e) { return { error: 'Gangguan koneksi Discord, invoice dibatalkan. Coba lagi.' }; }
         const msg = { id: msgId };
+        holdVer(channel.id);
         if (nameForNewInvoice(channel.name) !== channel.name) channel.setName(nameForNewInvoice(channel.name)).catch(() => {}); // invoice baru: lepas -done & -ver
 
         const embed = new EmbedBuilder().setColor(0xFF0000).setTitle('🧾 Invoice VibeBlox')
@@ -812,7 +818,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     }
 
     return {
-        start, prepareInvoice, applyKodeToEmbed, nameForNewInvoice, nameWithVer, syncVerName, sweepVerNames, onInvoiceDone, onInvoiceCancelled, getRecord, afterMainInvoice,
+        start, prepareInvoice, applyKodeToEmbed, nameForNewInvoice, nameWithVer, syncVerName, sweepVerNames, holdVer, onInvoiceDone, onInvoiceCancelled, getRecord, afterMainInvoice,
         buildQrisPayment, buildStaticQrisPayment, handleQrisSwitch, qrisProfile, getQrisActive: () => qrisActive, qrisTest, onTicketMessage, rebuildVerifPanel, scheduleVerifPanel, flushPing, catchUpProofs, cleanupStale,
         createDraft, markDraftUsed, handleDraftButton, handleDraftModal, onFormEdited, onChannelDelete, onMessageDelete,
         createInvoiceFromDraft, paidButton, handlePaidButton, setOnWaiting, setPlanButton, syncFormWithInvoices, updateFormFields, setOnRobuxChanged, priceFor, parseRobux, parseRobuxStrict, robuxFormText, parseType, totalFromEmbed, isImage

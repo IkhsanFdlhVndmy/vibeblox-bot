@@ -5415,6 +5415,7 @@ Jumlah Robux: `;
         {
             // invoice baru: lepas "-done" & "-ver" (belum selesai / belum diverifikasi) -> cukup 1x ganti nama
             const newName = interaction.channel.name.replace(/-done$/, '').replace(/-ver(?=-|$)/, '');
+            if (FX) { try { FX.bayar.holdVer(interaction.channel.id); } catch (e) {} } // invoice baru: jangan "-ver" sebelum datanya tersimpan
             if (newName !== interaction.channel.name) interaction.channel.setName(newName).catch(err => console.log('Abaikan: Rate limit rename (Hapus done/ver)'));
         }
 
@@ -5545,6 +5546,7 @@ Jumlah Robux: `;
         {
             // invoice baru: lepas "-done" & "-ver" (belum selesai / belum diverifikasi) -> cukup 1x ganti nama
             const newName = interaction.channel.name.replace(/-done$/, '').replace(/-ver(?=-|$)/, '');
+            if (FX) { try { FX.bayar.holdVer(interaction.channel.id); } catch (e) {} } // invoice baru: jangan "-ver" sebelum datanya tersimpan
             if (newName !== interaction.channel.name) interaction.channel.setName(newName).catch(err => console.log('Abaikan: Rate limit rename (Hapus done/ver)'));
         }
 
@@ -5826,6 +5828,7 @@ FX = setupFitur({
         hasActiveInvoice: async (channelId) => !!(await InvoiceTracker.findOne({ channelId }).lean().catch(() => null))
     }
 });
+if (process.env.VB_TEST_EXPOSE) global.__FX = FX; // khusus tes otomatis (tidak aktif di bot)
 client.on('interactionCreate', (interaction) => { if (FX.owns(interaction) && !dbDownGuard(interaction)) FX.handleInteraction(interaction); });
 client.once('ready', () => { FX.start(mongoose).catch(e => console.error('[FITUR] Gagal start:', e.message)); });
 
