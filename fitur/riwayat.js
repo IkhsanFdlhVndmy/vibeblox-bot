@@ -66,7 +66,8 @@ module.exports = function createRiwayat(ctx, core) {
     //   counted:false = sedang/belum selesai (tidak tampil di riwayat & laporan), counted:true = selesai.
     // Penambahan uang memakai "cap" nomor invoice (doneKeys) -> Done ulang setelah error/timeout TIDAK pernah dobel.
     const running = new Set();
-    async function lockDone(rec, dupMessage) {
+    // opts.finalized = invoice SUDAH bertanda selesai (footer "✅ ... Selesai")
+    async function lockDone(rec, dupMessage, opts = {}) {
         const DB_BUSY = '❌ Database sedang lambat/bermasalah — transaksi **BELUM selesai dicatat**. Tunggu sebentar lalu tekan **Done** lagi (aman, tidak akan terhitung dua kali).';
         if (running.has(rec.key)) return { stop: '⏳ Invoice ini sedang diproses (Done ditekan lebih dari sekali). Tunggu sebentar ya.' };
         running.add(rec.key);
@@ -74,8 +75,14 @@ module.exports = function createRiwayat(ctx, core) {
         try {
             const b = await beginDone(rec);
             if (b.error) return { stop: DB_BUSY, retry: true };
-            // Sudah selesai sebelumnya (atau catatan lama tanpa penanda) -> jangan diproses lagi
-            if (b.duplicate && b.existing?.counted !== false) return { stop: dupMessage(b.existing) };
+            if (b.duplicate) {
+                // Catatan LAMA (sebelum ada cap invoice) -> jangan diproses lagi (cap belum ada, bisa dobel)
+                if (b.existing?.counted === undefined || b.existing?.counted === null) return { stop: dupMessage(b.existing) };
+                // Invoice sudah bertanda selesai -> tidak ada yang perlu dilanjutkan
+                if (b.existing?.counted === true && opts.finalized) return { stop: dupMessage(b.existing) };
+                // selain itu: Done sempat terhenti di tengah -> DILANJUTKAN sampai invoice selesai
+                // (penambahan uang ber-cap invoice -> bagian yang sudah masuk tidak ditambah lagi)
+            }
             keep = true;
             return { go: true, resumed: !!b.duplicate };
         } finally {
@@ -83,6 +90,7 @@ module.exports = function createRiwayat(ctx, core) {
         }
     }
     function releaseDone(key) { running.delete(key); }
+    const isDoneRunning = (key) => running.has(key);
     // Tandai selesai (dicoba ulang; kalau tetap gagal, diperbaiki otomatis oleh repairDone)
     async function finishDone(key) {
         for (let i = 0; i < 3; i++) {
@@ -326,5 +334,5 @@ module.exports = function createRiwayat(ctx, core) {
         return interaction.editReply(await buildRiwayat(user, parseInt(pageStr, 10) || 1, staff));
     }
 
-    return { beginDone, lockDone, releaseDone, finishDone, repairDone, abortDone, recordManual, recordExpense, runImport, parseLegacy, handleCommand, handleButton, buildRiwayat, isPO, TYPE_LABEL, METHOD_LABEL };
+    return { beginDone, lockDone, releaseDone, isDoneRunning, finishDone, repairDone, abortDone, recordManual, recordExpense, runImport, parseLegacy, handleCommand, handleButton, buildRiwayat, isPO, TYPE_LABEL, METHOD_LABEL };
 };

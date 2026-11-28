@@ -1871,6 +1871,68 @@ client.once('ready', () => {
 
 // === EVENT: INTERAKSI SLASH COMMANDS & BUTTON ===
 const isUpdating = new Set();
+
+// ===== Tombol Done TIDAK BOLEH macet di "⏳ Processing..." =====
+const DONE_FINISHED = /^✅ .*Selesai/; // footer invoice yang sudah selesai ("✅ Invoice Selesai" / "✅ Partner Invoice Selesai")
+// Nyalakan lagi tombol Done (dicoba 3x; gagal dicatat ke log, tidak ditelan diam-diam). Invoice yang sudah selesai tidak disentuh.
+async function restoreDoneButton(channel, msgId, partner = false) {
+    for (let i = 0; i < 3; i++) {
+        try {
+            const msg = await channel.messages.fetch(msgId);
+            if (DONE_FINISHED.test(msg.embeds?.[0]?.footer?.text || '')) return true;
+            const rows = msg.components.map(row => {
+                const r = ActionRowBuilder.from(row);
+                r.components.forEach(btn => {
+                    const id = btn.data.custom_id || '';
+                    if (id.startsWith(partner ? 'pinv_done' : 'inv_done')) btn.setDisabled(false).setLabel('✅ Done');
+                    if (partner && id.startsWith('pinv_cancel')) btn.setDisabled(false);
+                });
+                return r;
+            });
+            await msg.edit({ components: rows });
+            return true;
+        } catch (e) {
+            if (e?.code === 10008 || e?.code === 10003) return false; // invoice / channel sudah dihapus
+            console.error(`[DONE] Gagal menyalakan lagi tombol Done (percobaan ${i + 1}):`, e?.code || '', e?.message);
+            await new Promise(r => setTimeout(r, 1500 * (i + 1)));
+        }
+    }
+    return false;
+}
+// Penjaga: Done ditekan tapi tidak diselesaikan (pesan pilihan ditutup / error / bot lambat) ->
+// setelah 3 menit tombol Done kembali aktif sendiri (kecuali sedang diproses atau invoice sudah selesai).
+const doneWatch = new Map();
+function stopDoneWatch(msgId) { clearTimeout(doneWatch.get(msgId)); doneWatch.delete(msgId); }
+function watchDoneButton(channel, msgId, partner = false) {
+    stopDoneWatch(msgId);
+    const fire = async () => {
+        const key = `${partner ? 'pinv' : 'inv'}:${msgId}`;
+        if (FX?.isDoneRunning(key)) { doneWatch.set(msgId, setTimeout(fire, 60 * 1000)); return; }
+        doneWatch.delete(msgId);
+        isUpdating.delete(`${partner ? 'pinv' : 'inv'}_done_${msgId}`);
+        await restoreDoneButton(channel, msgId, partner);
+    };
+    doneWatch.set(msgId, setTimeout(fire, +process.env.DONE_WATCH_MS || 3 * 60 * 1000));
+}
+// Bot menyala: tombol Done invoice yang tertinggal "Processing..." (mis. bot restart di tengah Done) dinyalakan lagi
+async function healStuckDoneButtons() {
+    if (!FX) return;
+    const recs = await InvoiceRecord.find({ status: { $in: ['open', 'waiting', 'paid'] }, createdAt: { $gte: new Date(Date.now() - 14 * 24 * 3600 * 1000) } })
+        .select('channelId messageId').lean().catch(() => []);
+    let healed = 0;
+    for (const r of recs) {
+        try {
+            const ch = await client.channels.fetch(r.channelId).catch(() => null);
+            const msg = ch ? await ch.messages.fetch(r.messageId).catch(() => null) : null;
+            if (!msg || DONE_FINISHED.test(msg.embeds?.[0]?.footer?.text || '')) continue;
+            const stuck = msg.components.some(row => (row.components || []).some(b => (b.customId || b.data?.custom_id || b.custom_id || '').startsWith('inv_done') && (b.disabled ?? b.data?.disabled)));
+            if (stuck && await restoreDoneButton(ch, r.messageId)) healed++;
+            await new Promise(res => setTimeout(res, 1000)); // pelan-pelan (rate limit Discord)
+        } catch (e) { /* lewati */ }
+    }
+    if (healed) console.log(`🔧 [DONE] ${healed} tombol Done yang macet dinyalakan lagi.`);
+}
+client.once('ready', () => setTimeout(() => healStuckDoneButtons().catch(() => {}), +process.env.DONE_HEAL_MS || 60 * 1000));
 let linkCommunityActive = false;
 let isCheckingEligible = false;
 let isCheckingTransaksi = false;
@@ -4091,6 +4153,7 @@ client.on('interactionCreate', async (interaction) => {
                     return newRow;
                 });
                 await interaction.update({ components: currentComponents });
+                watchDoneButton(interaction.channel, msgId); // tidak diselesaikan dalam 3 menit -> tombol Done aktif lagi
 
                 // Step 1: Langsung Pilih Metode Pembayaran (ephemeral)
                 const typeNames = { 'community': 'Community', 'gamepass_after': 'Gamepass After', 'gamepass_before': 'Gamepass Before', 'gig': 'GIG', 'vilog': 'Vilog', 'robux_plus': 'Robux Plus' };
@@ -4147,19 +4210,8 @@ client.on('interactionCreate', async (interaction) => {
         // Helper: re-enable Done button on invoice message
         const reEnableDone = async () => {
             isUpdating.delete(`inv_done_${invoiceMsgId}`);
-            try {
-                const invoiceMsg = await interaction.channel.messages.fetch(invoiceMsgId);
-                const origComponents = invoiceMsg.components.map(row => {
-                    const newRow = ActionRowBuilder.from(row);
-                    newRow.components.forEach(btn => {
-                        if (btn.data.custom_id && btn.data.custom_id.startsWith('inv_done')) {
-                            btn.setDisabled(false).setLabel('✅ Done');
-                        }
-                    });
-                    return newRow;
-                });
-                await invoiceMsg.edit({ components: origComponents });
-            } catch (e) {}
+            stopDoneWatch(invoiceMsgId);
+            await restoreDoneButton(interaction.channel, invoiceMsgId);
         };
 
         // --- CANCEL at any step ---
@@ -4254,8 +4306,8 @@ client.on('interactionCreate', async (interaction) => {
                 }
 
                 if (!targetUserId || !totalHarga || !amountRobux) {
-                    await interaction.editReply({ content: '❌ Gagal membaca data dari invoice.' });
-                    isUpdating.delete(`inv_done_${msgIdPart}`);
+                    await interaction.editReply({ content: '❌ Gagal membaca data dari invoice (Pembeli / Total Bayar / Jumlah Robux). Cek invoice-nya, lalu tekan Done lagi.' });
+                    await reEnableDone();
                     return;
                 }
 
@@ -4267,7 +4319,7 @@ client.on('interactionCreate', async (interaction) => {
                         type: typeValue, method, category: `${typeNames[typeValue] || typeValue} - ${methodNames[methodPick] || methodPick}`,
                         sumber: 'utama', channel: interaction.channel, staffId: interaction.user.id, kodeUnik: fxRec?.kodeUnik || 0,
                         qrisVia: qrisPick // QRIS yang aktif saat Done
-                    });
+                    }, { finalized: DONE_FINISHED.test(invoiceEmbed?.footer?.text || '') });
                     if (!fxLock?.go) {
                         fxMoneyCounted = true; // kunci TIDAK dihapus (sudah dihitung, atau bisa dilanjutkan saat Done ditekan lagi)
                         await interaction.editReply({ content: fxLock?.stop || '❌ Transaksi belum dicatat. Coba Done lagi.' });
@@ -4338,7 +4390,8 @@ client.on('interactionCreate', async (interaction) => {
                 await interaction.channel.send({ embeds: [autoVouchEmbed] });
                 await interaction.channel.send({ content: vouchTemplate });
 
-                await interaction.editReply({ content: '✅ Invoice selesai! Pencatatan dan Auto-Vouch berhasil diproses.' });
+                stopDoneWatch(msgIdPart);
+                await interaction.editReply({ content: '✅ Invoice selesai! Pencatatan dan Auto-Vouch berhasil diproses.', components: [] });
 
                 // --- PANEL STOCK: invoice sudah selesai (dibayar+autovouch) -> lepas dari tracking stock ---
                 try {
@@ -4408,22 +4461,14 @@ client.on('interactionCreate', async (interaction) => {
                 if (FX) FX.afterDone({ kind: 'main', channel: interaction.channel, invoiceMessageId: msgIdPart, type: typeValue, buyerId: targetUserId, robux: amountRobux });
 
             } catch (err) {
-                console.error("Invoice confirm error:", err.message);
-                // catatan TIDAK dihapus: Done ulang melanjutkan (penambahan uang ber-cap invoice -> tidak mungkin dobel)
-                await interaction.editReply({ content: '❌ Terjadi error saat memproses invoice. Tekan **Done** lagi (aman, tidak akan terhitung dua kali).' });
-                try {
-                    const invoiceMsg = await interaction.channel.messages.fetch(msgIdPart);
-                    const origComponents = invoiceMsg.components.map(row => {
-                        const newRow = ActionRowBuilder.from(row);
-                        newRow.components.forEach(btn => {
-                            if (btn.data.custom_id && btn.data.custom_id.startsWith('inv_done')) {
-                                btn.setDisabled(false).setLabel('✅ Done');
-                            }
-                        });
-                        return newRow;
-                    });
-                    await invoiceMsg.edit({ components: origComponents });
-                } catch(e) {}
+                console.error("Invoice confirm error:", err?.stack || err?.message || err);
+                if (FX) FX.doneErrorAlarm(interaction.channel, err);
+                // catatan TIDAK dihapus: proses ulang melanjutkan (penambahan uang ber-cap invoice -> tidak mungkin dobel)
+                const retryRow = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(customId).setLabel('🔁 Proses ulang').setStyle(ButtonStyle.Primary));
+                await interaction.editReply({ content: '❌ Terjadi error saat memproses invoice. Tekan **🔁 Proses ulang** di bawah atau **Done** lagi — aman, uang tidak akan terhitung dua kali.', components: [retryRow] }).catch(() => {});
+                stopDoneWatch(msgIdPart);
+                await restoreDoneButton(interaction.channel, msgIdPart);
             } finally {
                 isUpdating.delete(`inv_done_${msgIdPart}`);
                 if (FX && fxHeld) FX.releaseDone(fxKey);
@@ -4473,6 +4518,7 @@ client.on('interactionCreate', async (interaction) => {
                         return newRow;
                     });
                     await interaction.update({ components: currentComponents });
+                    watchDoneButton(interaction.channel, invoiceMsgId, true); // tidak diselesaikan dalam 3 menit -> aktif lagi
 
                     // Langsung tampilkan Konfirmasi Yakin/Tidak (Bypass Pemilihan Tipe & Metode)
                     const typeNames = { 'community': 'Community', 'gamepass_after': 'Gamepass After', 'gamepass_before': 'Gamepass Before', 'gig': 'GIG', 'vilog': 'Vilog', 'robux_plus': 'Robux Plus' };
@@ -4500,21 +4546,9 @@ client.on('interactionCreate', async (interaction) => {
         // Helper: Menghidupkan kembali tombol utama partner invoice
         const reEnableDonePartner = async () => {
             isUpdating.delete(`pinv_done_${invoiceMsgId}`);
+            stopDoneWatch(invoiceMsgId);
             try {
-                const invoiceMsg = await interaction.channel.messages.fetch(invoiceMsgId);
-                const origComponents = invoiceMsg.components.map(row => {
-                    const newRow = ActionRowBuilder.from(row);
-                    newRow.components.forEach(btn => {
-                        if (btn.data.custom_id && btn.data.custom_id.startsWith('pinv_done')) {
-                            btn.setDisabled(false).setLabel('✅ Done');
-                        }
-                        if (btn.data.custom_id && btn.data.custom_id.startsWith('pinv_cancel')) {
-                            btn.setDisabled(false);
-                        }
-                    });
-                    return newRow;
-                });
-                await invoiceMsg.edit({ components: origComponents });
+                await restoreDoneButton(interaction.channel, invoiceMsgId, true);
             } catch (e) {}
         };
 
@@ -4548,7 +4582,7 @@ client.on('interactionCreate', async (interaction) => {
                     }
                 }
 
-                if (!targetUserId || !totalHarga) return await interaction.editReply({ content: '❌ Gagal baca invoice.' });
+                if (!targetUserId || !totalHarga) { await interaction.editReply({ content: '❌ Gagal baca invoice (Pembeli / Total Bayar). Cek invoice-nya, lalu tekan Done lagi.' }); await reEnableDonePartner(); return; }
 
                 // --- FITUR: kunci anti dobel + catatan transaksi ---
                 if (FX) {
@@ -4556,7 +4590,7 @@ client.on('interactionCreate', async (interaction) => {
                         key: fxKey, source: 'partner', buyerId: targetUserId, amount: totalHarga, robux: amountRobux || null,
                         type: typeValue, category: typeValue, sumber: 'partner', channel: interaction.channel,
                         staffId: interaction.user.id, partnerId: interaction.user.id
-                    });
+                    }, { finalized: DONE_FINISHED.test(invoiceEmbed?.footer?.text || '') });
                     if (!fxLock?.go) {
                         fxMoneyCounted = true; // kunci TIDAK dihapus
                         await interaction.editReply({ content: fxLock?.stop || '❌ Transaksi belum dicatat. Coba Done lagi.' });
@@ -4620,7 +4654,8 @@ client.on('interactionCreate', async (interaction) => {
                 await interaction.channel.send({ embeds: [autoVouchEmbed] });
                 await interaction.channel.send({ content: vouchTemplate });
 
-                await interaction.editReply({ content: '✅ Transaksi Partner selesai!' });
+                stopDoneWatch(invoiceMsgId);
+                await interaction.editReply({ content: '✅ Transaksi Partner selesai!', components: [] });
 
                 // [UBAH NAMA CHANNEL JADI -DONE]
                 if (!interaction.channel.name.endsWith('-done')) {
@@ -4629,8 +4664,11 @@ client.on('interactionCreate', async (interaction) => {
                 if (FX) FX.afterDone({ kind: 'partner', channel: interaction.channel, invoiceMessageId: invoiceMsgId, type: typeValue, buyerId: targetUserId, robux: amountRobux });
 
             } catch (err) {
-                console.error("Partner Invoice error:", err);
-                await interaction.editReply({ content: '❌ Terjadi error sistem. Tekan **Done** lagi (aman, tidak akan terhitung dua kali).' });
+                console.error("Partner Invoice error:", err?.stack || err);
+                if (FX) FX.doneErrorAlarm(interaction.channel, err);
+                const retryRow = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(customId).setLabel('🔁 Proses ulang').setStyle(ButtonStyle.Primary));
+                await interaction.editReply({ content: '❌ Terjadi error sistem. Tekan **🔁 Proses ulang** di bawah atau **Done** lagi — aman, uang tidak akan terhitung dua kali.', components: [retryRow] }).catch(() => {});
                 await reEnableDonePartner();
             } finally {
                 isUpdating.delete(`pinv_done_${invoiceMsgId}`);

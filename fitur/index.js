@@ -144,11 +144,16 @@ module.exports = function setupFitur(ctx) {
 
         // Transaksi
         beginDone: (rec) => riwayat.beginDone(rec),
-        lockDone: async (rec) => {
-            try { return await riwayat.lockDone(rec, (ex) => FX.duplicateDoneMessage(ex)); }
+        lockDone: async (rec, opts) => {
+            try { return await riwayat.lockDone(rec, (ex) => FX.duplicateDoneMessage(ex), opts); }
             catch (e) { console.error('[FITUR] lockDone:', e.message); return { stop: '❌ Database sedang bermasalah — transaksi **BELUM dicatat**. Tekan **Done** lagi sebentar lagi.', retry: true }; }
         },
         releaseDone: (key) => { try { riwayat.releaseDone(key); } catch (e) {} },
+        isDoneRunning: (key) => { try { return riwayat.isDoneRunning(key); } catch (e) { return false; } },
+        // Done gagal -> owner diberi tahu penyebabnya di #alarm-bot
+        doneErrorAlarm: (channel, err) => {
+            try { core.alarm(`done_error_${channel?.id || ''}`, `⚠️ **Done invoice gagal** di <#${channel?.id}>: \`${String(err?.message || err).slice(0, 200)}\`\n-# Staf diminta menekan Done / 🔁 Proses ulang (aman, uang tidak terhitung 2x). Kalau terus gagal, kirim pesan ini ke developer.`, 10 * 60 * 1000); } catch (e) {}
+        },
         finishDone: safe('finishDone', (key) => riwayat.finishDone(key)),
         abortDone: safe('abortDone', (key) => riwayat.abortDone(key)),
         afterDone: safe('afterDone', async ({ kind, channel, invoiceMessageId, type, buyerId, robux }) => {
