@@ -4111,6 +4111,8 @@ client.on('interactionCreate', async (interaction) => {
                     return; // tombol QRIS tetap aktif
                 }
                 await interaction.followUp(fxQris || { embeds: [embedPay] });
+                // metode yang terakhir dibuka pembeli -> dipakai otomatis saat Done (staf tidak perlu memilih)
+                InvoiceRecord.updateOne({ messageId: interaction.message.id }, { $set: { payMethod: action } }).catch(() => {});
 
                 const newComponents = interaction.message.components.map(row => {
                     const newRow = ActionRowBuilder.from(row);
@@ -4158,21 +4160,20 @@ client.on('interactionCreate', async (interaction) => {
                 // Step 1: Langsung Pilih Metode Pembayaran (ephemeral)
                 const typeNames = { 'community': 'Community', 'gamepass_after': 'Gamepass After', 'gamepass_before': 'Gamepass Before', 'gig': 'GIG', 'vilog': 'Vilog', 'robux_plus': 'Robux Plus' };
 
-                const payRow = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder().setCustomId(`invf_pay_qris_${typeValue}_${msgId}`).setLabel('QRIS').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`invf_pay_bca_${typeValue}_${msgId}`).setLabel('BCA').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`invf_pay_dana_${typeValue}_${msgId}`).setLabel('Dana').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`invf_pay_gopay_${typeValue}_${msgId}`).setLabel('GoPay').setStyle(ButtonStyle.Secondary),
-                    new ButtonBuilder().setCustomId(`invf_pay_lainnya_${typeValue}_${msgId}`).setLabel('Lainnya').setStyle(ButtonStyle.Secondary)
+                // Langsung konfirmasi Yakin/Tidak (tanpa pilih metode). Metode = tombol pembayaran yang terakhir
+                // dibuka pembeli di invoice (BCA/QRIS/DANA/GOPAY); QRIS -> QRIS yang sedang aktif; tidak ada -> Lainnya.
+                const fxRecDone = FX ? await FX.bayar.getRecord(msgId).catch(() => null) : null;
+                const method = ['bca', 'qris', 'dana', 'gopay'].includes(fxRecDone?.payMethod) ? fxRecDone.payMethod : 'lainnya';
+                const methodLabel = method === 'qris' && FX ? `QRIS ${FX.bayar.qrisProfile().label}`
+                    : ({ bca: 'BCA', dana: 'Dana', gopay: 'GoPay', lainnya: 'Lainnya' }[method]);
+                const confirmRow = new ActionRowBuilder().addComponents(
+                    new ButtonBuilder().setCustomId(`invf_confirm_yes_${method}_${typeValue}_${msgId}`).setLabel('✅ Yakin').setStyle(ButtonStyle.Success),
+                    new ButtonBuilder().setCustomId(`invf_confirm_no_${msgId}`).setLabel('❌ Tidak').setStyle(ButtonStyle.Danger)
                 );
-                const cancelRow2 = new ActionRowBuilder().addComponents(
-                    new ButtonBuilder().setCustomId(`invf_cancel_${msgId}`).setLabel('Cancel').setStyle(ButtonStyle.Danger)
-                );
+                const confirmEmbed = new EmbedBuilder().setColor(0xFEE75C).setTitle('⚠️ Konfirmasi')
+                    .setDescription(`Tipe: **${typeNames[typeValue] || typeValue}**\nMetode: **${methodLabel}**${method === 'lainnya' ? ' *(pembeli tidak membuka tombol pembayaran)*' : ''}\n\nApakah kamu yakin ingin menyelesaikan invoice ini?`);
 
-                const payEmbed = new EmbedBuilder().setColor(0x4F4580).setTitle('💳 Pilih Metode Pembayaran')
-                    .setDescription(`Tipe: **${typeNames[typeValue] || typeValue}**\nPilih metode pembayaran:`);
-
-                await interaction.followUp({ embeds: [payEmbed], components: [payRow, cancelRow2], flags: MessageFlags.Ephemeral });
+                await interaction.followUp({ embeds: [confirmEmbed], components: [confirmRow], flags: MessageFlags.Ephemeral });
             } catch (err) {
                 console.error("Invoice Done error:", err.message);
                 isUpdating.delete(`inv_done_${msgId}`);
@@ -5262,13 +5263,14 @@ Jumlah Robux: `;
             return interaction.reply({ content: '❌ Perintah pre-order hanya bisa digunakan di dalam channel Ticket!', flags: MessageFlags.Ephemeral });
         }
 
-        if (interaction.channel.name.endsWith('-po')) {
+        if (/-po(?=-|$)/.test(interaction.channel.name)) { // juga "-po-ver" / "-po-done"
             return interaction.reply({ content: '⚠️ Channel ini **sudah** ditandai Pre-Order.', flags: MessageFlags.Ephemeral });
         }
 
         await interaction.deferReply(); // cegah interaction expired (>3 detik) kalau proses rename lambat
 
-        const newNamePO = `${interaction.channel.name}-po`;
+        // "-po" disisipkan SEBELUM penanda -ver/-done (urutan tetap: ...-po-ver-done)
+        const newNamePO = interaction.channel.name.replace(/((?:-ver)?(?:-done)?)$/, '-po$1');
 
         try {
             await interaction.channel.setName(newNamePO);
@@ -5410,9 +5412,10 @@ Jumlah Robux: `;
             return interaction.reply({ content: '❌ Perintah invoice hanya bisa digunakan di dalam channel Ticket!', flags: MessageFlags.Ephemeral });
         }
 
-        if (interaction.channel.name.endsWith('-done')) {
-            const newName = interaction.channel.name.replace('-done', '');
-            interaction.channel.setName(newName).catch(err => console.log('Abaikan: Rate limit rename (Hapus done)'));
+        {
+            // invoice baru: lepas "-done" & "-ver" (belum selesai / belum diverifikasi) -> cukup 1x ganti nama
+            const newName = interaction.channel.name.replace(/-done$/, '').replace(/-ver(?=-|$)/, '');
+            if (newName !== interaction.channel.name) interaction.channel.setName(newName).catch(err => console.log('Abaikan: Rate limit rename (Hapus done/ver)'));
         }
 
         await interaction.deferReply();
@@ -5539,9 +5542,10 @@ Jumlah Robux: `;
             return interaction.reply({ content: '❌ Perintah invoice hanya bisa digunakan di dalam channel Ticket!', flags: MessageFlags.Ephemeral });
         }
 
-        if (interaction.channel.name.endsWith('-done')) {
-            const newName = interaction.channel.name.replace('-done', '');
-            interaction.channel.setName(newName).catch(err => console.log('Abaikan: Rate limit rename (Hapus done)'));
+        {
+            // invoice baru: lepas "-done" & "-ver" (belum selesai / belum diverifikasi) -> cukup 1x ganti nama
+            const newName = interaction.channel.name.replace(/-done$/, '').replace(/-ver(?=-|$)/, '');
+            if (newName !== interaction.channel.name) interaction.channel.setName(newName).catch(err => console.log('Abaikan: Rate limit rename (Hapus done/ver)'));
         }
 
         await interaction.deferReply();

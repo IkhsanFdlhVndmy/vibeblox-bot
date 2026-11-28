@@ -114,6 +114,57 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         const firstLine = String(f.value).split('\n')[0];
         return parseInt(firstLine.replace(/[^\d]/g, ''), 10) || 0;
     }
+    // ---------------- Penanda "-ver" di nama tiket (pembayaran sudah diverifikasi admin) ----------------
+    // Sumber kebenaran = database (invoice TERAKHIR di tiket yang tidak dibatalkan sudah ditandai "Dibayar").
+    // Nama channel hanya mengikuti. Discord membatasi ganti nama (±2x / 10 menit per channel) -> kalau tertahan,
+    // dicoba lagi otomatis (tiap 2 menit & saat bot nyala) sampai nama sesuai. Urutan akhiran: ...-po-ver-done
+    const VER_TAG = /-ver(?=-|$)/;
+    function nameWithVer(name, on) {
+        if (!on) return name.replace(VER_TAG, '');
+        if (VER_TAG.test(name)) return name;
+        return /-done$/.test(name) ? name.replace(/-done$/, '-ver-done') : `${name}-ver`;
+    }
+    // invoice BARU di tiket: lepas "-done" & "-ver" (belum dibayar / belum selesai) -> 1x ganti nama saja
+    const nameForNewInvoice = (name) => name.replace(/-done$/, '').replace(VER_TAG, '');
+    const verInflight = new Map();   // channelId -> ganti nama yang sedang menunggu Discord (tidak ditumpuk)
+    const verPending = new Set();    // channel yang namanya belum sesuai -> dicoba lagi
+    async function wantVer(channelId) {
+        const rec = await InvoiceRecord.findOne({ channelId, status: { $ne: 'cancelled' }, messageId: { $not: /^tmp:/ } }).sort({ createdAt: -1 }).lean();
+        return !!rec?.paidAt;
+    }
+    async function syncVerName(channelId) {
+        if (verInflight.has(channelId)) { verPending.add(channelId); return; }
+        const ch = await client.channels.fetch(channelId).catch(() => null);
+        if (!ch || typeof ch.setName !== 'function') { verPending.delete(channelId); return; }
+        let want;
+        try { want = await wantVer(channelId); } catch (e) { verPending.add(channelId); return; } // database lambat -> nanti
+        const target = nameWithVer(ch.name, want);
+        if (target === ch.name) { verPending.delete(channelId); return; }
+        verPending.add(channelId); // dianggap belum beres sampai Discord benar-benar mengganti nama
+        const p = ch.setName(target)
+            .then(() => { console.log(`[VER] ${ch.name} -> ${target}`); })
+            .catch(e => { console.log(`[VER] Ganti nama ${ch.name} tertunda (${e.code || e.message}), dicoba lagi nanti.`); })
+            .finally(() => { verInflight.delete(channelId); });
+        verInflight.set(channelId, p);
+        // tunggu sebentar saja (rate limit Discord bisa menahan sampai 10 menit); sisanya dicek ulang oleh pengecek berkala
+        await Promise.race([p, new Promise(r => setTimeout(r, 5000))]);
+    }
+    async function sweepVerNames() {
+        // 1) channel yang tercatat belum sesuai
+        for (const id of [...verPending]) await syncVerName(id).catch(() => {});
+        // 2) dari database: invoice "Dibayar" 14 hari terakhir (aman setelah bot restart)
+        const paid = await InvoiceRecord.find({ paidAt: { $ne: null }, status: { $in: ['paid', 'done'] }, createdAt: { $gte: new Date(Date.now() - 14 * 24 * 3600 * 1000) } })
+            .select('channelId').lean().catch(() => []);
+        for (const id of new Set(paid.map(r => r.channelId))) {
+            const ch = client.channels.cache.get(id);
+            if (ch && !VER_TAG.test(ch.name) && !verInflight.has(id)) await syncVerName(id).catch(() => {});
+        }
+        // 3) channel bertanda -ver yang invoice terakhirnya belum dibayar (mis. ada invoice baru)
+        for (const ch of client.channels.cache.values()) {
+            if (ch?.name && VER_TAG.test(ch.name) && (h.TICKET_CATEGORY_IDS || []).includes(ch.parentId) && !verInflight.has(ch.id)) await syncVerName(ch.id).catch(() => {});
+        }
+    }
+
     // ---------------- QRIS aktif (utama DANA / cadangan ShopeePay) ----------------
     let qrisActive = CFG.QRIS_DEFAULT;
     const qrisProfile = (key = qrisActive) => CFG.QRIS_PROFILES[key] || CFG.QRIS_PROFILES[CFG.QRIS_DEFAULT];
@@ -232,6 +283,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         }
         if (!rec || !['open', 'waiting'].includes(rec.status)) return interaction.reply({ content: rec?.status === 'paid' ? '✅ Sudah ditandai dibayar.' : '❌ Invoice ini sudah selesai / dibatalkan.', flags: MessageFlags.Ephemeral });
         await InvoiceRecord.updateOne({ _id: rec._id }, { $set: { status: 'paid', paidAt: new Date(), paidBy: interaction.user.id } });
+        syncVerName(interaction.channel.id).catch(() => {}); // tiket ditandai "-ver" (dicoba lagi otomatis kalau tertahan Discord)
         const done = /^✅/.test(msg?.embeds?.[0]?.footer?.text || '');
         const components = (msg?.components || []).map(row => {
             const r = ActionRowBuilder.from(row);
@@ -533,7 +585,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         try { msgId = (await h.discordRetry(() => interaction.fetchReply())).id; }
         catch (e) { return { error: 'Gangguan koneksi Discord, invoice dibatalkan. Coba lagi.' }; }
         const msg = { id: msgId };
-        if (channel.name.endsWith('-done')) channel.setName(channel.name.replace('-done', '')).catch(() => {});
+        if (nameForNewInvoice(channel.name) !== channel.name) channel.setName(nameForNewInvoice(channel.name)).catch(() => {}); // invoice baru: lepas -done & -ver
 
         const embed = new EmbedBuilder().setColor(0xFF0000).setTitle('🧾 Invoice VibeBlox')
             .addFields(
@@ -750,6 +802,8 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     }
 
     function start() {
+        setTimeout(() => sweepVerNames().catch(() => {}), 45 * 1000);
+        setInterval(() => sweepVerNames().catch(() => {}), +process.env.VER_SWEEP_MS || 2 * 60 * 1000);
         loadQrisActive();
         const qt = setInterval(() => { if (qrisLoaded) clearInterval(qt); else loadQrisActive(); }, 30 * 1000);
         setTimeout(() => { catchUpProofs().catch(() => {}); scheduleVerifPanel(); }, 25000);
@@ -758,7 +812,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     }
 
     return {
-        start, prepareInvoice, applyKodeToEmbed, onInvoiceDone, onInvoiceCancelled, getRecord, afterMainInvoice,
+        start, prepareInvoice, applyKodeToEmbed, nameForNewInvoice, nameWithVer, syncVerName, sweepVerNames, onInvoiceDone, onInvoiceCancelled, getRecord, afterMainInvoice,
         buildQrisPayment, buildStaticQrisPayment, handleQrisSwitch, qrisProfile, getQrisActive: () => qrisActive, qrisTest, onTicketMessage, rebuildVerifPanel, scheduleVerifPanel, flushPing, catchUpProofs, cleanupStale,
         createDraft, markDraftUsed, handleDraftButton, handleDraftModal, onFormEdited, onChannelDelete, onMessageDelete,
         createInvoiceFromDraft, paidButton, handlePaidButton, setOnWaiting, setPlanButton, syncFormWithInvoices, updateFormFields, setOnRobuxChanged, priceFor, parseRobux, parseRobuxStrict, robuxFormText, parseType, totalFromEmbed, isImage

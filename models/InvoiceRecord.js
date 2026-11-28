@@ -18,6 +18,7 @@ const InvoiceRecordSchema = new mongoose.Schema({
     proofMessageId: { type: String, default: null },
     proofUrl: { type: String, default: null },
     closedAt: { type: Date, default: null },
+    payMethod: { type: String, default: null },    // tombol pembayaran yang terakhir dibuka pembeli: bca | qris | dana | gopay (dipakai saat Done)
     qrisVia: { type: String, default: null }       // QR bernominal yang DIKIRIM ke pembeli: dana | shopee (petunjuk saja, bukan bukti metode bayar)
 }, { timestamps: true });
 
