@@ -29,7 +29,7 @@ const isPO = (name) => /-po(-done)?$/i.test(name || '') || /-po-/i.test(name || 
 
 module.exports = function createRiwayat(ctx, core) {
     const { client, models } = ctx;
-    const { Transaction, User } = models;
+    const { Transaction, User, Store, Partner } = models;
 
     // ---------------- Pencatatan transaksi baru ----------------
     // Dipanggil SEBELUM uang dicatat. Kunci unik = 1 invoice hanya bisa dihitung 1x.
@@ -80,6 +80,17 @@ module.exports = function createRiwayat(ctx, core) {
                 if (b.existing?.counted === undefined || b.existing?.counted === null) return { stop: dupMessage(b.existing) };
                 // Invoice sudah bertanda selesai -> tidak ada yang perlu dilanjutkan
                 if (b.existing?.counted === true && opts.finalized) return { stop: dupMessage(b.existing) };
+                // Sudah dihitung tapi invoice belum bertanda selesai -> lanjutkan HANYA kalau cap invoice terbukti ada
+                // (uangnya ditambahkan dengan cap -> tidak bisa dobel). Tanpa cap (versi bot lama) -> berhenti, cek manual.
+                if (b.existing?.counted === true) {
+                    const capped = await Promise.all([
+                        b.existing.buyerId ? User.exists({ userId: b.existing.buyerId, doneKeys: rec.key }) : null,
+                        Store.exists({ storeId: 'VIBEBLOX_FINANCE', doneKeys: rec.key }),
+                        b.existing.partnerId ? Partner.exists({ partnerId: b.existing.partnerId, doneKeys: rec.key }) : null
+                    ]).catch(() => null);
+                    if (!capped) return { stop: DB_BUSY, retry: true };
+                    if (!capped.some(Boolean)) return { stop: dupMessage(b.existing) };
+                }
                 // selain itu: Done sempat terhenti di tengah -> DILANJUTKAN sampai invoice selesai
                 // (penambahan uang ber-cap invoice -> bagian yang sudah masuk tidak ditambah lagi)
             }

@@ -17,6 +17,7 @@ module.exports = function setupFitur(ctx) {
     const ops = require('./operasional')(ctx, core, stok);
     const war = require('./war')(ctx, core, bayar);
     const health = require('./kesehatan')(ctx, core);
+    const audit = require('./audit')(ctx, core);
     bayar.setOnRobuxChanged((channelId, robux) => { war.syncChannel(channelId, robux).catch(() => {}); });
     // Rencana payout muncul SEBELUM Robux dikirim: saat bukti bayar masuk, atau lewat tombol di invoice
     bayar.setPlanButton((id) => payout.planButton(id));
@@ -65,6 +66,7 @@ module.exports = function setupFitur(ctx) {
                 ] }
             ]
         },
+        audit.command,
         { name: 'qrisdana', description: '[Owner/Handler] Pakai QRIS DANA (utama) untuk semua pembayaran QRIS' },
         { name: 'qrisshopee', description: '[Owner/Handler] Pakai QRIS ShopeePay (cadangan, saat limit DANA hampir habis)' }
     ];
@@ -101,6 +103,7 @@ module.exports = function setupFitur(ctx) {
                 if (n === 'laporan') return await ops.handleLaporanCommand(interaction);
                 if (n === 'balas') return await ops.handleBalas(interaction);
                 if (n === 'restock-sold') return await stok.handleRestockSold(interaction);
+                if (n === 'audit-keuangan') return await audit.handle(interaction);
                 if (n === 'qrisdana') return await bayar.handleQrisSwitch(interaction, 'dana');
                 if (n === 'qrisshopee') return await bayar.handleQrisSwitch(interaction, 'shopee');
                 if (n === 'qris-tes') {
