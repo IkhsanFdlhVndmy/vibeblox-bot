@@ -770,7 +770,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     // ---------------- Support Ticket: form ikut kategori invoice di tiket ----------------
     // Sumber kebenaran = data invoice (yang tidak dibatalkan). Dihitung ulang penuh setiap kali, jadi
     // 2 invoice / beberapa kategori / invoice dibatalkan selalu menghasilkan form yang benar.
-    const SUPPORT_TITLE = '🎫 Order Tiket: 🛟 Support Ticket';
+    const SUPPORT_TITLE = '🎫 Order Tiket: 💁 Support Ticket';
     const INV_LABEL = { community: '💎 Robux Community', robux_plus: '🏷️ Robux Send Plus', vilog: '💳 Robux Vilog', gamepass_after: '💰 Robux Gamepass (After)', gamepass_before: '💰 Robux Gamepass (Before)', gig: '🎁 Gift In-Game' };
     const invLabel = (t) => INV_LABEL[t] || `🧾 ${TYPE_LABEL[t] || 'Lainnya'}`;
     function buildSupportForm(oldEmbed, recs) {
@@ -799,7 +799,7 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
             order.push({ name: '💰 Jumlah Robux', value: lines.join('\n').slice(0, 1024), inline: false });
         }
         const e = EmbedBuilder.from(oldEmbed).setTitle(title).setFields([...userF, ...order, ...otherF, ...statusF]);
-        if (groups.size) e.setFooter({ text: '🛟 Dibuka sebagai Support Ticket • form mengikuti invoice' });
+        if (groups.size) e.setFooter({ text: '💁 Dibuka sebagai Support Ticket • form mengikuti invoice' });
         else e.setFooter(null);
         return e;
     }

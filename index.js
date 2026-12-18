@@ -3504,7 +3504,7 @@ async function renderTicketPanel(channel) {
         .addFields(
             { name: '💎 Robux Community', value: 'Top up robux cepat melalui sistem Payout Community.', inline: false },
             { name: '🏷️ Robux Send Plus', value: 'Robux masuk secara instant tanpa pending via Roblox Plus.', inline: false },
-            { name: '🛟 Support Ticket', value: 'Untuk bertanya atau minta bantuan admin (kendala pesanan, info, dll).', inline: false },
+            { name: '💁 Support Ticket', value: 'Untuk bertanya atau minta bantuan admin (kendala pesanan, info, dll).', inline: false },
             { name: '💰 Robux Gamepass', value: 'Sistem After Tax (Terima Bersih). Robux cair setelah 5 Hari.', inline: false },
             { name: '🎁 Gift In-Game', value: 'Gift semua item atau gamepass di semua map Roblox.', inline: false },
             { name: '👑 Limited Item', value: 'Pembelian item Limited Roblox.', inline: false },
@@ -3517,7 +3517,7 @@ async function renderTicketPanel(channel) {
     const allButtons = [
         { id: 'community', label: '💎 Robux Community' },
         { id: 'robux_plus', label: '🏷️ Robux Send' },
-        { id: 'support', label: '🛟 Support Ticket' },
+        { id: 'support', label: '💁 Support Ticket' },
         { id: 'gamepass', label: '💰 Robux Gamepass' },
         { id: 'gig', label: '🎁 Gift In-Game' },
         { id: 'limited', label: '👑 Limited Item' },
@@ -3897,7 +3897,7 @@ client.on('interactionCreate', async (interaction) => {
             const typeLabels = {
                 'community': '💎 Robux Community',
                 'robux_plus': '🏷️ Robux Send Plus',
-                'support': '🛟 Support Ticket',
+                'support': '💁 Support Ticket',
                 'vilog': '💳 Robux Vilog',
                 'gamepass': '💰 Robux Gamepass',
                 'gig': '🎁 Gift In-Game',
