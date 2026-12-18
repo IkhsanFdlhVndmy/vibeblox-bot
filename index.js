@@ -1528,37 +1528,21 @@ async function handleAutoCloseCancelButton(interaction) {
     }).catch(() => {});
 }
 
-// --- 3b. TOMBOL "TUTUP SEKARANG" (pembeli / staf, dengan konfirmasi) ---
-async function acCanAct(interaction) {
-    const ticket = await Ticket.findOne({ channelId: interaction.channel.id });
-    const staff = await acIsStaffUser(interaction.guild, interaction.member, interaction.user.id);
-    return { ticket, allowed: staff || [ticket?.autoClose?.buyerId, ticket?.creatorId].includes(interaction.user.id) };
-}
+// --- 3b. TOMBOL "TUTUP SEKARANG" (siapa saja yang ada di tiket, langsung tutup tanpa konfirmasi) ---
+// Yang bisa melihat tombol ini = yang punya akses ke channel tiket, jadi tidak perlu cek peran.
+// Keamanan tetap dijaga di acCloseNow: hanya saat auto-close aktif, tidak ada invoice berjalan / transaksi baru,
+// transcript + lampiran WAJIB tersimpan dulu, klik ganda hanya menutup 1x.
 async function handleAutoCloseNowButton(interaction) {
-    const id = interaction.customId;
-    if (id === 'ac_closenow_no') {
+    if (interaction.customId === 'ac_closenow_no') {
         return interaction.update({ content: '👍 Oke, tiket tidak ditutup.', components: [] }).catch(() => {});
     }
-    // jawab Discord dulu (server lambat -> tidak "interaction failed"), baru cek data
+    // ac_closenow (atau tombol konfirmasi versi lama "ac_closenow_yes" yang masih terbuka)
+    const fromOldConfirm = interaction.customId === 'ac_closenow_yes';
     try {
-        if (id === 'ac_closenow') await interaction.deferReply({ flags: MessageFlags.Ephemeral });
-        else await interaction.deferUpdate();
-    } catch (e) { return; }
-    const say = (content, components = []) => interaction.editReply({ content, components }).catch(() => {});
-    const { ticket, allowed } = await acCanAct(interaction);
-    if (!allowed) return say('❌ Hanya pembeli tiket ini atau staf yang bisa menutup tiket.');
-    if (!['armed', 'paused'].includes(ticket?.autoClose?.state)) {
-        return say('ℹ️ Penutupan otomatis sudah tidak aktif (dibatalkan / ada transaksi baru), jadi tiket tidak bisa ditutup dari tombol ini. Minta staf menutup tiket ya.');
-    }
-    if (id === 'ac_closenow') {
-        return say('⚠️ **Yakin tutup tiket ini sekarang?**\nSeluruh percakapan & lampiran disimpan dulu, lalu tiket dihapus. Tiket yang sudah ditutup tidak bisa dibuka lagi.', [
-            new ActionRowBuilder().addComponents(
-                new ButtonBuilder().setCustomId('ac_closenow_yes').setLabel('Ya, tutup sekarang').setStyle(ButtonStyle.Danger),
-                new ButtonBuilder().setCustomId('ac_closenow_no').setLabel('Batal').setStyle(ButtonStyle.Secondary)
-            )
-        ]);
-    }
-    // ac_closenow_yes
+        if (fromOldConfirm) await interaction.deferUpdate();
+        else await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+    } catch (e) { return; } // terlambat dijawab Discord -> tidak ditutup, bisa ditekan lagi
+    const say = (content) => interaction.editReply({ content, components: [] }).catch(() => {});
     await say('🔒 Menyimpan percakapan & menutup tiket...');
     const res = await acCloseNow(interaction.channel.id, interaction.user.id);
     if (!res.ok) await say(`❌ Tiket **tidak** ditutup: ${res.reason}.`);
@@ -1574,6 +1558,11 @@ async function acCloseNow(channelId, userId) {
         if (!before) return { ok: false, reason: 'penutupan otomatis sudah tidak aktif' };
         const prevState = before.autoClose.state;
         const restore = () => acTransition(channelId, ['closing'], { state: prevState }).catch(() => {});
+        // pembeli baru mengirim lampiran (mungkin bukti bayar order baru) & belum dibalas staf -> jangan ditutup dulu
+        if (prevState === 'paused' && /lampiran/i.test(before.autoClose.reason || '')) {
+            await restore();
+            return { ok: false, reason: 'ada lampiran (mungkin bukti bayar) yang belum dibalas staf. Tunggu staf membalas dulu ya' };
+        }
         try {
             const { channel, gone } = await acFetchChannel(channelId);
             if (gone) { acActiveChannels.delete(channelId); await acTransition(channelId, ['closing'], { state: null }); return { ok: true }; }
