@@ -268,6 +268,7 @@ module.exports = function setupFitur(ctx) {
             if (tipe === 'community') core.setCommunityClosed(!applied.status); // status sudah tersimpan -> salinan di memori ikut
             if (tipe === 'community') await stok.onCommunityModeChanged(applied.status ? (applied.modeLabel === 'Pre-Order' ? 'preorder' : 'normal') : 'disable', panelChannelId);
         }),
+        formLock: (channelId, fn) => core.formLock(channelId, fn),
         panelLabel: (id, label, config) => { try { return eligible.panelLabel(id, label, config); } catch (e) { return label; } },
         extraPanelRows: (config) => { try { return stok.extraPanelRows(config); } catch (e) { return []; } },
 

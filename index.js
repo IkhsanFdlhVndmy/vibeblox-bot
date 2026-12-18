@@ -88,7 +88,7 @@ function withTicketLock(task, maxHoldMs = 10000) {
 
 // Pesan ke pembeli kalau tiket TIDAK bisa dibuat karena gangguan (Discord / server / kategori penuh).
 // Sengaja TIDAK menyebut error/Discord — pembeli cukup tahu tiket sedang ditutup (detail error tetap di log bot).
-const TICKET_LABEL = { community: 'Robux Community', robux_plus: 'Robux Send Plus', vilog: 'Robux Vilog', gamepass: 'Robux Gamepass', gig: 'Gift In-Game', limited: 'Limited Item', mm: 'Middleman' };
+const TICKET_LABEL = { community: 'Robux Community', robux_plus: 'Robux Send Plus', support: 'Support', vilog: 'Robux Vilog', gamepass: 'Robux Gamepass', gig: 'Gift In-Game', limited: 'Limited Item', mm: 'Middleman' };
 // KHUSUS database (MongoDB) putus: tiket ditutup SEMENTARA, pembeli diminta konfirmasi ke admin.
 // (War penuh / Disable / gangguan Discord tetap memakai ticketClosedReply / pesan "stok habis")
 function ticketPausedReply(type) {
@@ -96,6 +96,7 @@ function ticketPausedReply(type) {
 }
 function ticketClosedReply(type) {
     if (type === 'mm') return '❌ **Tiket Middleman sudah ditutup untuk sementara.**\nSilakan pantau pengumuman (announce) untuk info selanjutnya ya!';
+    if (type === 'support') return '❌ **Support Ticket sedang ditutup untuk sementara.**\nSilakan coba lagi nanti atau pantau pengumuman (announce) ya!';
     const label = TICKET_LABEL[type] || 'ini';
     return `❌ **Tiket ${label} sudah ditutup karena stok sudah habis.**\nSilakan tunggu stok selanjutnya di pengumuman (announce) ya!`;
 }
@@ -564,7 +565,7 @@ const slashCommands = [
                 choices: [
                     { name: 'Community', value: 'community' },
                     { name: 'Send Plus', value: 'robux_plus' },
-                    { name: 'Vilog', value: 'vilog' },
+                    { name: 'Support Ticket', value: 'support' },
                     { name: 'Gamepass', value: 'gamepass' },
                     { name: 'Gift In-Game', value: 'gig' },
                     { name: 'Limited Item', value: 'limited' },
@@ -1246,6 +1247,7 @@ function acBuildNotice(buyerId, state, { closeAt = null, reason = null, viaRemin
             opening +
             `Tiket akan **ditutup otomatis <t:${ts}:R>** (pukul <t:${ts}:t>).\n\n` +
             `• Masih ada keperluan? Ketik **Jangan Tutup** atau tekan tombol di bawah.\n` +
+            `• Sudah tidak ada keperluan? Tekan **Tutup Sekarang**.\n` +
             `• Mengirim pesan akan menunda penutupan 30 menit.\n` +
             `• Mau order lagi, kirim bukti bayar, atau ada pertanyaan? Penutupan otomatis ditunda sampai staf membalas.` +
             (reason ? `\n\n-# ${reason}` : '') +
@@ -1264,7 +1266,8 @@ function acBuildNotice(buyerId, state, { closeAt = null, reason = null, viaRemin
         );
     }
     const row = new ActionRowBuilder().addComponents(
-        new ButtonBuilder().setCustomId('ac_cancel').setLabel('✋ Jangan Tutup').setStyle(ButtonStyle.Secondary).setDisabled(buttonDisabled)
+        new ButtonBuilder().setCustomId('ac_cancel').setLabel('✋ Jangan Tutup').setStyle(ButtonStyle.Secondary).setDisabled(buttonDisabled),
+        new ButtonBuilder().setCustomId('ac_closenow').setLabel('🔒 Tutup Sekarang').setStyle(ButtonStyle.Danger).setDisabled(buttonDisabled)
     );
     return { content: `<@${buyerId}>`, embeds: [embed], components: [row], allowedMentions: { users: [buyerId] } };
 }
@@ -1523,6 +1526,88 @@ async function handleAutoCloseCancelButton(interaction) {
         content: ok ? '✅ Penutupan otomatis dibatalkan. Tiket tetap terbuka.' : 'ℹ️ Penutupan otomatis sudah tidak aktif.',
         flags: MessageFlags.Ephemeral
     }).catch(() => {});
+}
+
+// --- 3b. TOMBOL "TUTUP SEKARANG" (pembeli / staf, dengan konfirmasi) ---
+async function acCanAct(interaction) {
+    const ticket = await Ticket.findOne({ channelId: interaction.channel.id });
+    const staff = await acIsStaffUser(interaction.guild, interaction.member, interaction.user.id);
+    return { ticket, allowed: staff || [ticket?.autoClose?.buyerId, ticket?.creatorId].includes(interaction.user.id) };
+}
+async function handleAutoCloseNowButton(interaction) {
+    const id = interaction.customId;
+    if (id === 'ac_closenow_no') {
+        return interaction.update({ content: '👍 Oke, tiket tidak ditutup.', components: [] }).catch(() => {});
+    }
+    // jawab Discord dulu (server lambat -> tidak "interaction failed"), baru cek data
+    try {
+        if (id === 'ac_closenow') await interaction.deferReply({ flags: MessageFlags.Ephemeral });
+        else await interaction.deferUpdate();
+    } catch (e) { return; }
+    const say = (content, components = []) => interaction.editReply({ content, components }).catch(() => {});
+    const { ticket, allowed } = await acCanAct(interaction);
+    if (!allowed) return say('❌ Hanya pembeli tiket ini atau staf yang bisa menutup tiket.');
+    if (!['armed', 'paused'].includes(ticket?.autoClose?.state)) {
+        return say('ℹ️ Penutupan otomatis sudah tidak aktif (dibatalkan / ada transaksi baru), jadi tiket tidak bisa ditutup dari tombol ini. Minta staf menutup tiket ya.');
+    }
+    if (id === 'ac_closenow') {
+        return say('⚠️ **Yakin tutup tiket ini sekarang?**\nSeluruh percakapan & lampiran disimpan dulu, lalu tiket dihapus. Tiket yang sudah ditutup tidak bisa dibuka lagi.', [
+            new ActionRowBuilder().addComponents(
+                new ButtonBuilder().setCustomId('ac_closenow_yes').setLabel('Ya, tutup sekarang').setStyle(ButtonStyle.Danger),
+                new ButtonBuilder().setCustomId('ac_closenow_no').setLabel('Batal').setStyle(ButtonStyle.Secondary)
+            )
+        ]);
+    }
+    // ac_closenow_yes
+    await say('🔒 Menyimpan percakapan & menutup tiket...');
+    const res = await acCloseNow(interaction.channel.id, interaction.user.id);
+    if (!res.ok) await say(`❌ Tiket **tidak** ditutup: ${res.reason}.`);
+}
+async function acCloseNow(channelId, userId) {
+    const out = await acWithLock(channelId, async () => {
+        // atomik: hanya kalau auto-close masih aktif (klik ganda / "Jangan Tutup" bersamaan -> hanya satu yang jalan)
+        const before = await Ticket.findOneAndUpdate(
+            { channelId, 'autoClose.state': { $in: ['armed', 'paused'] } },
+            { $set: { 'autoClose.state': 'closing' } },
+            { returnDocument: 'before' }
+        );
+        if (!before) return { ok: false, reason: 'penutupan otomatis sudah tidak aktif' };
+        const prevState = before.autoClose.state;
+        const restore = () => acTransition(channelId, ['closing'], { state: prevState }).catch(() => {});
+        try {
+            const { channel, gone } = await acFetchChannel(channelId);
+            if (gone) { acActiveChannels.delete(channelId); await acTransition(channelId, ['closing'], { state: null }); return { ok: true }; }
+            if (!channel) { await restore(); return { ok: false, reason: 'Discord sedang gangguan, coba lagi sebentar' }; }
+            const tv = await TicketVouch.findOne({ channelId });
+            if (!tv || +tv.doneAt !== +before.autoClose.forDoneAt) { await restore(); return { ok: false, reason: 'ada transaksi baru di tiket ini' }; }
+            const messages = await acFetchAllMessages(channel);
+            if (messages.truncated) { await restore(); return { ok: false, reason: 'riwayat tiket terlalu panjang, minta staf menutup manual' }; }
+            if (acFindActiveInvoice(messages)) { await restore(); return { ok: false, reason: 'masih ada invoice yang berjalan' }; }
+            if (messages.some(m => acIsInvoiceMessage(m) && m.createdTimestamp > +tv.doneAt)) { await restore(); return { ok: false, reason: 'ada invoice baru' }; }
+            const ticket = await Ticket.findOne({ channelId });
+            const result = await closeTicketWithTranscript(channel, ticket || before, {
+                closedByText: `<@${userId}> (Tutup Sekarang)`,
+                messages,
+                strictAttachments: true, // bukti bayar wajib tersalin sebelum tiket dihapus
+                beforeDelete: async (lastMessageId) => {
+                    const fresh = await Ticket.findOne({ channelId });
+                    if (fresh?.autoClose?.state !== 'closing') return 'status tiket berubah';
+                    const newer = [...(await channel.messages.fetch({ limit: 50, after: lastMessageId, cache: false })).values()];
+                    if (newer.some(m => m.author.id === client.user.id && acIsInvoiceMessage(m))) return 'ada invoice baru';
+                    if (newer.some(m => !m.author.bot && m.attachments?.size > 0)) return 'ada lampiran baru (mungkin bukti bayar)';
+                    return null;
+                }
+            });
+            if (!result.ok) { await restore(); return { ok: false, reason: result.reason }; }
+            return { ok: true };
+        } catch (e) {
+            console.error(`Tutup Sekarang gagal di ${channelId}:`, e.message);
+            await restore();
+            return { ok: false, reason: 'terjadi gangguan, coba lagi' };
+        }
+    });
+    if (out === AC_LOCK_BUSY) return { ok: false, reason: 'tiket sedang diproses, coba lagi beberapa detik lagi' };
+    return out;
 }
 
 // --- 4. PENUTUPAN (dengan validasi ulang menyeluruh) ---
@@ -3430,7 +3515,7 @@ async function renderTicketPanel(channel) {
         .addFields(
             { name: '💎 Robux Community', value: 'Top up robux cepat melalui sistem Payout Community.', inline: false },
             { name: '🏷️ Robux Send Plus', value: 'Robux masuk secara instant tanpa pending via Roblox Plus.', inline: false },
-            { name: '💳 Robux Vilog', value: 'Top up Robux instant melalui metode login akun (100% Aman).', inline: false },
+            { name: '🛟 Support Ticket', value: 'Untuk bertanya atau minta bantuan admin (kendala pesanan, info, dll).', inline: false },
             { name: '💰 Robux Gamepass', value: 'Sistem After Tax (Terima Bersih). Robux cair setelah 5 Hari.', inline: false },
             { name: '🎁 Gift In-Game', value: 'Gift semua item atau gamepass di semua map Roblox.', inline: false },
             { name: '👑 Limited Item', value: 'Pembelian item Limited Roblox.', inline: false },
@@ -3443,7 +3528,7 @@ async function renderTicketPanel(channel) {
     const allButtons = [
         { id: 'community', label: '💎 Robux Community' },
         { id: 'robux_plus', label: '🏷️ Robux Send' },
-        { id: 'vilog', label: '💳 Robux Vilog' },
+        { id: 'support', label: '🛟 Support Ticket' },
         { id: 'gamepass', label: '💰 Robux Gamepass' },
         { id: 'gig', label: '🎁 Gift In-Game' },
         { id: 'limited', label: '👑 Limited Item' },
@@ -3579,6 +3664,10 @@ client.on('interactionCreate', async (interaction) => {
 
         if (['community', 'robux_plus', 'vilog'].includes(type)) {
             modal.addComponents(new ActionRowBuilder().addComponents(userRoblox), new ActionRowBuilder().addComponents(jmlRobux));
+        } else if (type === 'support') {
+            modal.setTitle('Support Ticket');
+            const keperluan = new TextInputBuilder().setCustomId('keperluan').setLabel('Keperluan / pertanyaan').setStyle(TextInputStyle.Paragraph).setMaxLength(1000).setRequired(true);
+            modal.addComponents(new ActionRowBuilder().addComponents(userRoblox), new ActionRowBuilder().addComponents(keperluan));
         } else if (type === 'gamepass') {
             modal.addComponents(new ActionRowBuilder().addComponents(jmlRobux));
         } else if (type === 'gig') {
@@ -3705,6 +3794,7 @@ client.on('interactionCreate', async (interaction) => {
         const channelPrefixes = {
             'community': 'community',
             'robux_plus': 'visend',
+            'support': 'support',
             'vilog': 'vilog',
             'gamepass': 'gamepass',
             'gig': 'gig',
@@ -3818,6 +3908,7 @@ client.on('interactionCreate', async (interaction) => {
             const typeLabels = {
                 'community': '💎 Robux Community',
                 'robux_plus': '🏷️ Robux Send Plus',
+                'support': '🛟 Support Ticket',
                 'vilog': '💳 Robux Vilog',
                 'gamepass': '💰 Robux Gamepass',
                 'gig': '🎁 Gift In-Game',
@@ -3828,7 +3919,7 @@ client.on('interactionCreate', async (interaction) => {
             const ticketEmbed = new EmbedBuilder()
                 .setColor(0x4F4580)
                 .setTitle(`🎫 Order Tiket: ${typeLabels[type]}`)
-                .setDescription(`Halo <@${interaction.user.id}>! Terima kasih telah membuka tiket. Silakan tunggu staf kami untuk merespons pesanan Anda.\n\n**Data Pemesanan:**`)
+                .setDescription(`Halo <@${interaction.user.id}>! Terima kasih telah membuka tiket. Silakan tunggu staf kami untuk merespons ${type === 'support' ? 'keperluan' : 'pesanan'} Anda.\n\n**${type === 'support' ? 'Data Tiket' : 'Data Pemesanan'}:**`)
                 .setThumbnail(interaction.user.displayAvatarURL());
 
             // Masukkan data form ke Embed
@@ -3836,6 +3927,11 @@ client.on('interactionCreate', async (interaction) => {
                 ticketEmbed.addFields(
                     { name: '👤 Username Roblox', value: `\`${interaction.fields.getTextInputValue('user_roblox')}\``, inline: true },
                     { name: '💰 Jumlah Robux', value: (FX ? FX.robuxFormText(interaction.fields.getTextInputValue('jml_robux')) : `**${interaction.fields.getTextInputValue('jml_robux')} R$**`), inline: true }
+                );
+            } else if (type === 'support') {
+                ticketEmbed.addFields(
+                    { name: '👤 Username Roblox', value: `\`${interaction.fields.getTextInputValue('user_roblox')}\``, inline: true },
+                    { name: '📝 Keperluan', value: interaction.fields.getTextInputValue('keperluan').slice(0, 1024) || '-', inline: false }
                 );
             } else if (type === 'gamepass') {
                 ticketEmbed.addFields({ name: '💰 Jumlah Robux', value: (FX ? FX.robuxFormText(interaction.fields.getTextInputValue('jml_robux')) : `**${interaction.fields.getTextInputValue('jml_robux')} R$**`), inline: true });
@@ -3900,6 +3996,9 @@ client.on('interactionCreate', async (interaction) => {
     if (interaction.isButton() && interaction.customId === 'ac_cancel') {
         return handleAutoCloseCancelButton(interaction);
     }
+    if (interaction.isButton() && ['ac_closenow', 'ac_closenow_yes', 'ac_closenow_no'].includes(interaction.customId)) {
+        return handleAutoCloseNowButton(interaction);
+    }
     // --- TICKET ACTION BUTTONS (CLAIM / CLOSE / UNCLAIM) ---
     if (interaction.isButton() && interaction.customId.startsWith('ta_')) {
         const action = interaction.customId;
@@ -3919,16 +4018,20 @@ client.on('interactionCreate', async (interaction) => {
             ticketData.claimedBy = interaction.user.id;
             await ticketData.save();
 
-            const oldEmbed = EmbedBuilder.from(interaction.message.embeds[0]);
-            oldEmbed.setColor(0x57F287) // Hijau
-                    .addFields({ name: '🎯 Status Tiket', value: `Diklaim oleh: <@${interaction.user.id}>\nPada: <t:${Math.floor(Date.now() / 1000)}:f>`, inline: false });
-
             const newRow = new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId('ta_unclaim').setLabel('🔄 Unclaim').setStyle(ButtonStyle.Secondary),
                 new ButtonBuilder().setCustomId('ta_close').setLabel('🔒 Close Ticket').setStyle(ButtonStyle.Danger)
             );
-
-            await interaction.message.edit({ embeds: [oldEmbed], components: [newRow] });
+            // dibaca ulang di dalam antrean form -> tidak menimpa perubahan form lain (mis. form Support ikut invoice)
+            const editClaim = async () => {
+                const fresh = await interaction.message.fetch().catch(() => interaction.message);
+                const oldEmbed = EmbedBuilder.from(fresh.embeds[0]);
+                oldEmbed.setFields((oldEmbed.data.fields || []).filter(f => !f.name.includes('Status Tiket')))
+                        .setColor(0x57F287) // Hijau
+                        .addFields({ name: '🎯 Status Tiket', value: `Diklaim oleh: <@${interaction.user.id}>\nPada: <t:${Math.floor(Date.now() / 1000)}:f>`, inline: false });
+                await fresh.edit({ embeds: [oldEmbed], components: [newRow] });
+            };
+            await (FX ? FX.formLock(interaction.channel.id, editClaim) : editClaim());
             await interaction.followUp({ content: `✅ Tiket telah berhasil kamu *claim*, <@${interaction.user.id}>!`, flags: MessageFlags.Ephemeral });
         }
 
@@ -3943,17 +4046,19 @@ client.on('interactionCreate', async (interaction) => {
             ticketData.claimedBy = null;
             await ticketData.save();
 
-            const oldEmbed = EmbedBuilder.from(interaction.message.embeds[0]);
-            // Hapus field terakhir (Status claim)
-            oldEmbed.data.fields.pop();
-            oldEmbed.setColor(0x4F4580);
-
             const originalRow = new ActionRowBuilder().addComponents(
                 new ButtonBuilder().setCustomId('ta_claim').setLabel('🎯 Claim Ticket').setStyle(ButtonStyle.Success),
                 new ButtonBuilder().setCustomId('ta_close').setLabel('🔒 Close Ticket').setStyle(ButtonStyle.Danger)
             );
-
-            await interaction.message.edit({ embeds: [oldEmbed], components: [originalRow] });
+            const editUnclaim = async () => {
+                const fresh = await interaction.message.fetch().catch(() => interaction.message);
+                const oldEmbed = EmbedBuilder.from(fresh.embeds[0]);
+                // Hapus field Status claim (dicari dari namanya, bukan "field terakhir")
+                oldEmbed.setFields((oldEmbed.data.fields || []).filter(f => !f.name.includes('Status Tiket')));
+                oldEmbed.setColor(0x4F4580);
+                await fresh.edit({ embeds: [oldEmbed], components: [originalRow] });
+            };
+            await (FX ? FX.formLock(interaction.channel.id, editUnclaim) : editUnclaim());
             await interaction.channel.send({ content: `🔄 <@${interaction.user.id}> melepaskan claim dari tiket ini. Admin lain kini dapat melakukan claim.` });
         }
 
@@ -5305,6 +5410,7 @@ Jumlah Robux: `;
 
         await interaction.deferReply({ flags: MessageFlags.Ephemeral });
 
+        const editFormRun = async () => {
         try {
             const messages = await interaction.channel.messages.fetch({ limit: 5, after: interaction.channel.id });
             const formMsg = messages.find(m => m.author.id === client.user.id && m.embeds[0]?.title?.startsWith('🎫 Order Tiket'));
@@ -5348,6 +5454,8 @@ Jumlah Robux: `;
             console.error('Gagal editform:', err.message);
             return interaction.editReply({ content: '❌ Gagal update form tiket. Coba lagi.' });
         }
+        };
+        return FX ? FX.formLock(interaction.channel.id, editFormRun) : editFormRun();
     }
 
     // ==================================================

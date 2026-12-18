@@ -185,12 +185,14 @@ module.exports = function createPayout(ctx, core, eligible) {
             if (!recipients.length) return;
             await Ticket.updateOne({ channelId: channel.id }, { $set: { robloxUsername: eligible.norm(recipients[0].username) } });
             eligible.setChannelUsername(channel.id, recipients[0].username); // daftar username di memori ikut
-            const msgs = await channel.messages.fetch({ limit: 5, after: channel.id });
-            const form = [...msgs.values()].find(m => m.author?.id === client.user.id && m.embeds?.[0]?.title?.startsWith('🎫 Order Tiket'));
-            if (!form) return;
-            const value = recipients.length === 1 ? `\`${recipients[0].username}\`` : recipients.map(r => `\`${r.username}\` · ${fmt(r.amount)} R$`).join('\n');
-            const fields = form.embeds[0].fields.map(f => (f.name.includes('Username Roblox') ? { name: f.name, value, inline: f.inline } : f));
-            await form.edit({ embeds: [EmbedBuilder.from(form.embeds[0]).setFields(fields)] });
+            await core.formLock(channel.id, async () => {
+                const msgs = await channel.messages.fetch({ limit: 5, after: channel.id });
+                const form = [...msgs.values()].find(m => m.author?.id === client.user.id && m.embeds?.[0]?.title?.startsWith('🎫 Order Tiket'));
+                if (!form) return;
+                const value = recipients.length === 1 ? `\`${recipients[0].username}\`` : recipients.map(r => `\`${r.username}\` · ${fmt(r.amount)} R$`).join('\n');
+                const fields = form.embeds[0].fields.map(f => (f.name.includes('Username Roblox') ? { name: f.name, value, inline: f.inline } : f));
+                await form.edit({ embeds: [EmbedBuilder.from(form.embeds[0]).setFields(fields)] });
+            });
         } catch (e) { /* tampilan saja */ }
     }
 

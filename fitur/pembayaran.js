@@ -448,8 +448,10 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
             let gone = false;
             const ch = await client.channels.fetch(rec.channelId).catch(e => { if (e?.code === 10003) gone = true; return null; });
             if (ch) await ch.messages.fetch(rec.messageId).catch(e => { if (e?.code === 10008) gone = true; });
-            if (gone) await closeRecord(rec.messageId, 'cancelled');
-            else await InvoiceRecord.updateOne({ _id: rec._id }, { $set: { updatedAt: new Date() } }).catch(() => {});
+            if (gone) {
+                await closeRecord(rec.messageId, 'cancelled');
+                if (ch) syncFormWithInvoices(ch).catch(() => {}); // form Support ikut (invoice hilang)
+            } else await InvoiceRecord.updateOne({ _id: rec._id }, { $set: { updatedAt: new Date() } }).catch(() => {});
             await new Promise(r => setTimeout(r, 500));
         }
     }
@@ -746,18 +748,74 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         return interaction.editReply({ content: '✅ Pesanan diperbarui. Staf akan mengecek sebelum invoice dibuat.' });
     }
 
+    async function fetchFormMessage(channel) {
+        const messages = await channel.messages.fetch({ limit: 5, after: channel.id });
+        return messages.find(m => m.author.id === client.user.id && m.embeds[0]?.title?.startsWith('🎫 Order Tiket')) || null;
+    }
     async function updateFormFields(channel, username, robux, robuxText = null) {
         try {
-            const messages = await channel.messages.fetch({ limit: 5, after: channel.id });
-            const formMsg = messages.find(m => m.author.id === client.user.id && m.embeds[0]?.title?.startsWith('🎫 Order Tiket'));
-            if (!formMsg) return;
-            const fields = formMsg.embeds[0].fields.map(f => {
-                if (username && f.name.includes('Username Roblox')) return { name: f.name, value: `\`${username}\``, inline: f.inline };
-                if ((robux || robuxText) && f.name.includes('Jumlah Robux')) return { name: f.name, value: robuxText || `**${fmt(robux)} R$**`, inline: f.inline };
-                return f;
+            await core.formLock(channel.id, async () => {
+                const formMsg = await fetchFormMessage(channel);
+                if (!formMsg) return;
+                const fields = formMsg.embeds[0].fields.map(f => {
+                    if (username && f.name.includes('Username Roblox')) return { name: f.name, value: `\`${username}\``, inline: f.inline };
+                    if ((robux || robuxText) && f.name.includes('Jumlah Robux')) return { name: f.name, value: robuxText || `**${fmt(robux)} R$**`, inline: f.inline };
+                    return f;
+                });
+                await formMsg.edit({ embeds: [EmbedBuilder.from(formMsg.embeds[0]).setFields(fields)] });
             });
-            await formMsg.edit({ embeds: [EmbedBuilder.from(formMsg.embeds[0]).setFields(fields)] });
         } catch (e) { /* tampilan saja */ }
+    }
+
+    // ---------------- Support Ticket: form ikut kategori invoice di tiket ----------------
+    // Sumber kebenaran = data invoice (yang tidak dibatalkan). Dihitung ulang penuh setiap kali, jadi
+    // 2 invoice / beberapa kategori / invoice dibatalkan selalu menghasilkan form yang benar.
+    const SUPPORT_TITLE = '🎫 Order Tiket: 🛟 Support Ticket';
+    const INV_LABEL = { community: '💎 Robux Community', robux_plus: '🏷️ Robux Send Plus', vilog: '💳 Robux Vilog', gamepass_after: '💰 Robux Gamepass (After)', gamepass_before: '💰 Robux Gamepass (Before)', gig: '🎁 Gift In-Game' };
+    const invLabel = (t) => INV_LABEL[t] || `🧾 ${TYPE_LABEL[t] || 'Lainnya'}`;
+    function buildSupportForm(oldEmbed, recs) {
+        const groups = new Map(); // tipe -> { robux, count } (urut invoice pertama)
+        for (const r of [...recs].sort((a, b) => new Date(a.createdAt) - new Date(b.createdAt))) {
+            const k = r.type || 'lainnya';
+            const g = groups.get(k) || { robux: 0, count: 0 };
+            g.robux += r.robux || 0; g.count++;
+            groups.set(k, g);
+        }
+        const old = oldEmbed.fields || [];
+        const isOrder = (f) => f.name.includes('Jumlah Robux');
+        const isStatus = (f) => f.name.includes('Status Tiket'); // claim, selalu paling bawah
+        const userF = old.filter(f => f.name.includes('Username Roblox'));
+        const otherF = old.filter(f => !isOrder(f) && !isStatus(f) && !f.name.includes('Username Roblox'));
+        const statusF = old.filter(isStatus);
+        const order = [];
+        let title = SUPPORT_TITLE;
+        if (groups.size === 1) {
+            const [[t, g]] = [...groups];
+            title = `🎫 Order Tiket: ${invLabel(t)}`;
+            order.push({ name: '💰 Jumlah Robux', value: `**${fmt(g.robux)} R$**${g.count > 1 ? `\n-# total dari ${g.count} invoice` : ''}`, inline: true });
+        } else if (groups.size > 1) {
+            title = `🎫 Order Tiket: ${[...groups.keys()].map(invLabel).join(' + ')}`.slice(0, 256);
+            const lines = [...groups].map(([t, g]) => `${invLabel(t)}: **${fmt(g.robux)} R$**${g.count > 1 ? ` (${g.count} invoice)` : ''}`);
+            order.push({ name: '💰 Jumlah Robux', value: lines.join('\n').slice(0, 1024), inline: false });
+        }
+        const e = EmbedBuilder.from(oldEmbed).setTitle(title).setFields([...userF, ...order, ...otherF, ...statusF]);
+        if (groups.size) e.setFooter({ text: '🛟 Dibuka sebagai Support Ticket • form mengikuti invoice' });
+        else e.setFooter(null);
+        return e;
+    }
+    async function syncSupportForm(channel) {
+        return core.formLock(channel.id, async () => {
+            // dibaca DI DALAM antrean -> selalu data terbaru (invoice yang dibuat/dibatalkan bersamaan tetap benar)
+            const recs = await InvoiceRecord.find({ channelId: channel.id, status: { $in: ['open', 'waiting', 'paid', 'done'] }, messageId: { $not: /^tmp:/ } }).lean();
+            const formMsg = await fetchFormMessage(channel);
+            if (!formMsg) return;
+            const next = buildSupportForm(formMsg.embeds[0], recs);
+            const cur = formMsg.embeds[0];
+            const same = cur.title === next.data.title && (cur.footer?.text || null) === (next.data.footer?.text || null)
+                && JSON.stringify((cur.fields || []).map(f => [f.name, f.value, !!f.inline])) === JSON.stringify((next.data.fields || []).map(f => [f.name, f.value, !!f.inline]));
+            if (same) return; // tidak ada perubahan -> tidak edit (hemat batas Discord)
+            await formMsg.edit({ embeds: [next] });
+        });
     }
 
     // Form tiket mengikuti invoice: "Jumlah Robux" = total invoice yang masih berlaku di tiket ini
@@ -765,6 +823,8 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
     function setOnRobuxChanged(fn) { onRobuxChanged = fn; }
     async function syncFormWithInvoices(channel) {
         try {
+            const ticket = await Ticket.findOne({ channelId: channel.id }).select('ticketType').lean().catch(() => null);
+            if (ticket?.ticketType === 'support') return await syncSupportForm(channel);
             const recs = await InvoiceRecord.find({ channelId: channel.id, status: { $in: ['open', 'waiting', 'paid', 'done'] }, messageId: { $not: /^tmp:/ } }).lean();
             if (!recs.length) return;
             const total = recs.reduce((s2, r) => s2 + (r.robux || 0), 0);
@@ -821,6 +881,6 @@ module.exports = function createPembayaran(ctx, core, riwayat, stok, eligible) {
         start, prepareInvoice, applyKodeToEmbed, nameForNewInvoice, nameWithVer, syncVerName, sweepVerNames, holdVer, onInvoiceDone, onInvoiceCancelled, getRecord, afterMainInvoice,
         buildQrisPayment, buildStaticQrisPayment, handleQrisSwitch, qrisProfile, getQrisActive: () => qrisActive, qrisTest, onTicketMessage, rebuildVerifPanel, scheduleVerifPanel, flushPing, catchUpProofs, cleanupStale,
         createDraft, markDraftUsed, handleDraftButton, handleDraftModal, onFormEdited, onChannelDelete, onMessageDelete,
-        createInvoiceFromDraft, paidButton, handlePaidButton, setOnWaiting, setPlanButton, syncFormWithInvoices, updateFormFields, setOnRobuxChanged, priceFor, parseRobux, parseRobuxStrict, robuxFormText, parseType, totalFromEmbed, isImage
+        createInvoiceFromDraft, paidButton, handlePaidButton, setOnWaiting, setPlanButton, syncFormWithInvoices, buildSupportForm, updateFormFields, setOnRobuxChanged, priceFor, parseRobux, parseRobuxStrict, robuxFormText, parseType, totalFromEmbed, isImage
     };
 };

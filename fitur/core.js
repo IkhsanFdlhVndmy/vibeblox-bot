@@ -103,6 +103,21 @@ module.exports = function createCore(ctx) {
     const communityClosed = () => commGate.closed === true;
     const communityGateVer = () => commGate.ver;
 
+    // Form tiket (embed "🎫 Order Tiket") diubah dari banyak tempat (claim, /editform, invoice, payout).
+    // Semua perubahan per tiket diantrekan di sini supaya tidak saling menimpa (baca terbaru -> ubah -> simpan).
+    const formLocks = new Map();
+    function formLock(channelId, fn) {
+        const prev = formLocks.get(channelId) || Promise.resolve();
+        let markStarted;
+        const started = new Promise(r => { markStarted = r; });
+        const run = prev.then(() => { markStarted(); return fn(); });
+        // giliran berikutnya tetap jalan kalau satu perubahan macet (maks 15 dtk sejak gilirannya mulai)
+        const tail = Promise.race([run.catch(() => {}), started.then(() => new Promise(r => { const t = setTimeout(r, 15000); if (t.unref) t.unref(); }))]);
+        formLocks.set(channelId, tail);
+        tail.then(() => { if (formLocks.get(channelId) === tail) formLocks.delete(channelId); });
+        return run;
+    }
+
     const fmt = (n) => Number(n || 0).toLocaleString('id-ID');
     const rp = (n) => `Rp ${fmt(n)}`;
     const snowflakeTime = (id) => Number((BigInt(id) >> 22n) + 1420070400000n);
@@ -111,7 +126,7 @@ module.exports = function createCore(ctx) {
         CFG, settings, loadSettings, isOn, setSetting, getState, setState,
         dayKey, dayStart, addDays, wibDate, ts, stat,
         isStaff, isInvoiceStaff, isOwner, hasAnyRole,
-        sendTo, alarm, clearAlarm, fmt, rp, snowflakeTime,
+        sendTo, alarm, clearAlarm, fmt, rp, snowflakeTime, formLock,
         setCommunityClosed, syncCommunityClosed, communityClosed, communityGateVer,
         get settingsLoaded() { return settingsLoaded; }
     };
